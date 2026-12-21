@@ -1609,6 +1609,63 @@ static WCHAR *build_command_line( WCHAR **wargv )
 }
 
 
+#ifdef __PROSPERO__
+/***********************************************************************
+ *           ps5_start_hid_services
+ *
+ * The title skips wineboot, so no services run in it. For the GPU title
+ * (when the user selects DualSense), start services.exe alone,
+ * with --ps5-hid: it then starts only PlugPlay and winebus, which carries
+ * the virtual DualSense. It is not waited for.
+ */
+static void ps5_start_hid_services( WCHAR *env, SIZE_T size )
+{
+    static const WCHAR appnameW[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s',
+        '\\','s','y','s','t','e','m','3','2','\\','s','e','r','v','i','c','e','s','.','e','x','e',0};
+    static const WCHAR cmdlineW[] = {'"','C',':','\\','w','i','n','d','o','w','s','\\',
+        's','y','s','t','e','m','3','2','\\','s','e','r','v','i','c','e','s','.','e','x','e','"',
+        ' ','-','-','p','s','5','-','h','i','d',0};
+    const struct wine_ps5_title_runtime *runtime = ps5_title_get_runtime();
+    RTL_USER_PROCESS_PARAMETERS params = { sizeof(params), sizeof(params) };
+    PS_ATTRIBUTE_LIST ps_attr;
+    PS_CREATE_INFO create_info;
+    HANDLE process, thread;
+    UNICODE_STRING nameW;
+    unsigned int status;
+
+    if (!runtime || !runtime->vulkan_proc || !runtime->vulkan_proc( "wineDualSenseEnabled" )) return;
+
+    env[size] = 0;
+    params.Flags           = PROCESS_PARAMS_FLAG_NORMALIZED;
+    params.Environment     = env;
+    params.EnvironmentSize = size;
+    init_unicode_string( &params.CurrentDirectory.DosPath, system_dir + 4 );
+    init_unicode_string( &params.ImagePathName, appnameW + 4 );
+    init_unicode_string( &params.CommandLine, cmdlineW );
+    init_unicode_string( &params.WindowTitle, appnameW + 4 );
+    init_unicode_string( &nameW, appnameW );
+
+    ps_attr.TotalLength = sizeof(ps_attr);
+    ps_attr.Attributes[0].Attribute    = PS_ATTRIBUTE_IMAGE_NAME;
+    ps_attr.Attributes[0].Size         = sizeof(appnameW) - sizeof(WCHAR);
+    ps_attr.Attributes[0].ValuePtr     = (WCHAR *)appnameW;
+    ps_attr.Attributes[0].ReturnLength = NULL;
+
+    wine_server_fd_to_handle( 2, GENERIC_WRITE | SYNCHRONIZE, OBJ_INHERIT, &params.hStdError );
+    status = NtCreateUserProcess( &process, &thread, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS,
+                                  NULL, NULL, 0, 0, &params, &create_info, &ps_attr );
+    NtClose( params.hStdError );
+    if (status)
+    {
+        ERR( "failed to start services.exe for HID %x\n", status );
+        return;
+    }
+    NtClose( thread );
+    NtClose( process );
+    TRACE( "started services.exe for HID\n" );
+}
+#endif
+
 /***********************************************************************
  *           run_wineboot
  */
@@ -1636,6 +1693,7 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     {
         virtual_init_user_shared_data();
         sceKernelDebugOutText( 0, "wine: title wineboot skipped; prefix must be initialized by payload Wine; no boot event wait\n" );
+        ps5_start_hid_services( env, size );
         return;
     }
 #endif

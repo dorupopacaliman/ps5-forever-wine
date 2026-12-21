@@ -230,6 +230,10 @@ extern NTSTATUS udev_bus_init(void *);
 extern NTSTATUS udev_bus_wait(void *);
 extern NTSTATUS udev_bus_stop(void *);
 
+extern NTSTATUS ps5_bus_init(void *);
+extern NTSTATUS ps5_bus_wait(void *);
+extern NTSTATUS ps5_bus_stop(void *);
+
 extern NTSTATUS iohid_bus_init(void *);
 extern NTSTATUS iohid_bus_wait(void *);
 extern NTSTATUS iohid_bus_stop(void *);

@@ -406,6 +406,22 @@ static BOOL is_root_pnp_service(HDEVINFO set, const struct service_entry *servic
     return FALSE;
 }
 
+/* services.exe --ps5-hid (started by the PS5 GPU title): only the services
+ * the virtual DualSense needs. Other drivers stay off, as without services. */
+static BOOL ps5_hid_only(void)
+{
+#ifdef __WINE_PS5__
+    return !!wcsstr(GetCommandLineW(), L" --ps5-hid");
+#else
+    return FALSE;
+#endif
+}
+
+static BOOL ps5_hid_service(const struct service_entry *service)
+{
+    return !wcsicmp(service->name, L"PlugPlay") || !wcsicmp(service->name, L"winebus");
+}
+
 static void scmdatabase_autostart_services(struct scmdatabase *db)
 {
     struct service_entry **services_list;
@@ -431,6 +447,11 @@ static void scmdatabase_autostart_services(struct scmdatabase *db)
             service->config.dwStartType == SERVICE_AUTO_START ||
             (set != INVALID_HANDLE_VALUE && is_root_pnp_service(set, service)))
         {
+            if (ps5_hid_only() && !ps5_hid_service(service))
+            {
+                WINE_TRACE("ps5-hid: not starting %s\n", wine_dbgstr_w(service->name));
+                continue;
+            }
             if (i+1 >= size)
             {
                 struct service_entry **slist_new;
@@ -1296,6 +1317,33 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
     return 0;
 }
 
+/* wineboot, which the PS5 title skips, publishes the volatile
+ * ActiveComputerName key at boot. Without it every named-pipe RPC handoff
+ * fails (rpcrt4_ncacn_np_handoff), so no client reaches services or PlugPlay.
+ * Publish the stored name the way wineboot does. */
+static void ps5_publish_computer_name(void)
+{
+    WCHAR buffer[256];
+    DWORD type, size = sizeof(buffer);
+    HKEY key, subkey;
+
+    if (RegOpenKeyW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\ComputerName", &key))
+        return;
+    if (!RegOpenKeyW(key, L"ComputerName", &subkey))
+    {
+        if (RegQueryValueExW(subkey, L"ComputerName", NULL, &type, (BYTE *)buffer, &size)) size = 0;
+        RegCloseKey(subkey);
+        if (size && !RegCreateKeyExW(key, L"ActiveComputerName", 0, NULL, REG_OPTION_VOLATILE,
+                                     KEY_ALL_ACCESS, NULL, &subkey, NULL))
+        {
+            RegSetValueExW(subkey, L"ComputerName", 0, type, (const BYTE *)buffer, size);
+            RegCloseKey(subkey);
+            WINE_TRACE("ps5-hid: published computer name %s\n", wine_dbgstr_w(buffer));
+        }
+    }
+    RegCloseKey(key);
+}
+
 int __cdecl main(int argc, char *argv[])
 {
     static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
@@ -1329,6 +1377,7 @@ int __cdecl main(int argc, char *argv[])
     if (err != ERROR_SUCCESS)
         return err;
 
+    if (ps5_hid_only()) ps5_publish_computer_name();
     load_registry_parameters();
     err = scmdatabase_create(&active_database);
     if (err != ERROR_SUCCESS)

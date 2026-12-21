@@ -2246,6 +2246,25 @@ NTSTATUS udev_bus_stop(void *args)
     return STATUS_SUCCESS;
 }
 
+#elif defined(__PROSPERO__)
+
+/* The PS5 has no udev; its bus slot carries the title's virtual DualSense. */
+NTSTATUS udev_bus_init(void *args)
+{
+    TRACE("PS5 virtual DualSense bus\n");
+    return ps5_bus_init(args);
+}
+
+NTSTATUS udev_bus_wait(void *args)
+{
+    return ps5_bus_wait(args);
+}
+
+NTSTATUS udev_bus_stop(void *args)
+{
+    return ps5_bus_stop(args);
+}
+
 #else
 
 NTSTATUS udev_bus_init(void *args)

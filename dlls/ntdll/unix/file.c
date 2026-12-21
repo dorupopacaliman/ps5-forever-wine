@@ -10630,6 +10630,9 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
             handle, device == FILE_DEVICE_DISK || device == FILE_DEVICE_CD_ROM ||
                     device == FILE_DEVICE_DVD || device == FILE_DEVICE_CONTROLLER ||
                     device == FILE_DEVICE_MASS_STORAGE ))) return status;
+    /* A successful flush does not handle the ioctl. Preserve the server
+     * fallback for devices without a local implementation, including HID. */
+    status = STATUS_NOT_SUPPORTED;
 #endif
 
     switch (device)
