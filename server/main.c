@@ -40,6 +40,9 @@
 # include <pthread.h>
 # include <poll.h>
 # include <sys/socket.h>
+# include <stdint.h>
+# include <string.h>
+# include <sys/mman.h>
 # include <ps5platform/klog.h>
 # include <ps5platform/heap.h>
 # include <ps5platform/libc.h>
@@ -347,33 +350,275 @@ void inprocess_trace( const char *format, ... )
 }
 
 
+/* The private server must not share an allocator lock with title threads.
+ * A thread suspended inside the title heap keeps its arena lock while
+ * the server works through suspension; the heap's FOOTERS route each free
+ * to the block's own arena, and direct requests allocate server objects
+ * from the arenas of the client threads that run them. When the server
+ * then freed such a block, from thread_timeout's end_wait for example, it
+ * waited on a lock held by a suspended thread waiting on the server.
+ * Server blocks therefore come from size classes in chunks of its own.
+ * Memory is reused, never returned. Blocks from anywhere else keep their
+ * owner's free. All server code holds server_heap_lock only briefly and
+ * runs with SIGUSR1 masked. */
+#define SERVER_HEAP_ALIGN 32
+#define SERVER_HEAP_CHUNK ((size_t)8 << 20)
+#define SERVER_HEAP_CARVE_MAX ((size_t)1 << 20)   /* larger: a mapping of its own */
+#define SERVER_HEAP_CLASS_MAX ((size_t)64 << 20)  /* larger: returned to its source */
+#define SERVER_HEAP_REGIONS 4096
+#define SERVER_HEAP_MAGIC 0x5e4e4850u
+#define SERVER_HEAP_NONE 0xffffffffu
+
+struct server_block
+{
+    unsigned int magic;
+    unsigned int cls;     /* SERVER_HEAP_NONE: an unclassed mapping */
+    size_t size;          /* usable bytes */
+    struct server_block *next_free;
+    size_t pad;
+};
+
+struct server_region
+{
+    uintptr_t base, end;
+    int from_title;       /* came from ps5_heap_malloc, not mmap */
+};
+
+static pthread_mutex_t server_heap_lock = PTHREAD_MUTEX_INITIALIZER;
+static size_t server_classes[96];
+static unsigned int server_class_count;
+static struct server_block *server_free_lists[96];
+static struct server_region server_regions[SERVER_HEAP_REGIONS];
+static unsigned int server_region_count;
+static char *server_carve, *server_carve_end;
+static size_t server_heap_bytes;
+static int server_heap_requests;  /* title threads may hold heap locks now */
+
+static void server_heap_init_classes(void)
+{
+    size_t size, power;
+    unsigned int i;
+
+    for (size = SERVER_HEAP_ALIGN; size <= 512; size += SERVER_HEAP_ALIGN)
+        server_classes[server_class_count++] = size;
+    for (power = 512; power < SERVER_HEAP_CLASS_MAX; power *= 2)
+        for (i = 5; i <= 8; i++)
+            server_classes[server_class_count++] = power * i / 4;
+}
+
+static unsigned int server_heap_class( size_t size )
+{
+    unsigned int low = 0, high = server_class_count;
+
+    if (!server_class_count) server_heap_init_classes();
+    if (size > server_classes[server_class_count - 1]) return SERVER_HEAP_NONE;
+    while (low < high)
+    {
+        unsigned int mid = (low + high) / 2;
+        if (server_classes[mid] < size) low = mid + 1;
+        else high = mid;
+    }
+    return low;
+}
+
+static struct server_region *server_heap_region( const void *ptr )
+{
+    uintptr_t at = (uintptr_t)ptr;
+    unsigned int low = 0, high = server_region_count;
+
+    while (low < high)
+    {
+        unsigned int mid = (low + high) / 2;
+        if (server_regions[mid].end <= at) low = mid + 1;
+        else high = mid;
+    }
+    if (low < server_region_count && server_regions[low].base <= at) return &server_regions[low];
+    return NULL;
+}
+
+static void server_heap_forget( struct server_region *region )
+{
+    unsigned int index = region - server_regions;
+    memmove( region, region + 1, (server_region_count - index - 1) * sizeof(*region) );
+    server_region_count--;
+}
+
+/* Called with server_heap_lock held. Before requests start, no title thread
+ * can hold a heap lock, so the title heap is safe and conserves flexible
+ * memory. Afterwards mmap is tried first. */
+static void *server_heap_map( size_t bytes )
+{
+    struct server_region *slot;
+    void *ptr = NULL;
+    int from_title = 0;
+    unsigned int index;
+
+    if (server_region_count == SERVER_HEAP_REGIONS) return NULL;
+    if (server_heap_requests)
+    {
+        ptr = mmap( NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+        if (ptr == MAP_FAILED) ptr = NULL;
+    }
+    if (!ptr && (ptr = ps5_heap_malloc( bytes ))) from_title = 1;
+    if (!ptr) return NULL;
+
+    for (index = 0; index < server_region_count; index++)
+        if (server_regions[index].base > (uintptr_t)ptr) break;
+    slot = &server_regions[index];
+    memmove( slot + 1, slot, (server_region_count - index) * sizeof(*slot) );
+    slot->base = (uintptr_t)ptr;
+    slot->end = (uintptr_t)ptr + bytes;
+    slot->from_title = from_title;
+    server_region_count++;
+    server_heap_bytes += bytes;
+    inprocess_trace( "private heap map bytes=%zu source=%s total=%zu regions=%u\n", bytes,
+                     from_title ? "title" : "mmap", server_heap_bytes, server_region_count );
+    return ptr;
+}
+
+static void *server_heap_alloc( size_t size )
+{
+    unsigned int cls = server_heap_class( size ? size : 1 );
+    size_t usable = cls == SERVER_HEAP_NONE ? (size + 0xffff) & ~(size_t)0xffff : server_classes[cls];
+    size_t need = usable + sizeof(struct server_block);
+    struct server_block *block = NULL;
+
+    if (size > SIZE_MAX / 2) return NULL;
+    pthread_mutex_lock( &server_heap_lock );
+    if (cls != SERVER_HEAP_NONE && (block = server_free_lists[cls]))
+        server_free_lists[cls] = block->next_free;
+    else if (usable <= SERVER_HEAP_CARVE_MAX)
+    {
+        if ((size_t)(server_carve_end - server_carve) < need)
+        {
+            char *chunk = server_heap_map( SERVER_HEAP_CHUNK );
+            if (chunk)
+            {
+                server_carve = chunk;
+                server_carve_end = chunk + SERVER_HEAP_CHUNK;
+            }
+        }
+        if ((size_t)(server_carve_end - server_carve) >= need)
+        {
+            block = (struct server_block *)server_carve;
+            server_carve += need;
+        }
+    }
+    else block = server_heap_map( need );
+    pthread_mutex_unlock( &server_heap_lock );
+    if (!block) return NULL;
+    block->magic = SERVER_HEAP_MAGIC;
+    block->cls = cls;
+    block->size = usable;
+    block->next_free = NULL;
+    return block + 1;
+}
+
+/* Returns the usable size of a server block, or 0 when another heap owns ptr. */
+static size_t server_heap_owns( void *ptr )
+{
+    struct server_region *region;
+    size_t size = 0;
+    int bad = 0;
+
+    pthread_mutex_lock( &server_heap_lock );
+    if ((region = server_heap_region( ptr )))
+    {
+        struct server_block *block = (struct server_block *)ptr - 1;
+        if ((uintptr_t)block < region->base || block->magic != SERVER_HEAP_MAGIC) bad = 1;
+        else size = block->size;
+    }
+    pthread_mutex_unlock( &server_heap_lock );
+    if (bad) fatal_error( "private heap: bad block %p\n", ptr );
+    return size;
+}
+
+static void server_heap_release( void *ptr )
+{
+    struct server_block *block = (struct server_block *)ptr - 1;
+    struct server_region *region;
+    void *base = NULL;
+    size_t bytes = 0;
+    int from_title = 0;
+
+    if (block->magic != SERVER_HEAP_MAGIC) fatal_error( "private heap: bad free %p\n", ptr );
+    pthread_mutex_lock( &server_heap_lock );
+    if (block->cls != SERVER_HEAP_NONE)
+    {
+        block->next_free = server_free_lists[block->cls];
+        server_free_lists[block->cls] = block;
+    }
+    else if ((region = server_heap_region( block )))
+    {
+        base = (void *)region->base;
+        bytes = region->end - region->base;
+        from_title = region->from_title;
+        server_heap_bytes -= bytes;
+        server_heap_forget( region );
+    }
+    pthread_mutex_unlock( &server_heap_lock );
+    /* Only unclassed blocks over SERVER_HEAP_CLASS_MAX get here. */
+    if (base && from_title) ps5_heap_free( base );
+    else if (base) munmap( base, bytes );
+}
+
+static void inprocess_heap_requests_started(void)
+{
+    pthread_mutex_lock( &server_heap_lock );
+    server_heap_requests = 1;
+    pthread_mutex_unlock( &server_heap_lock );
+}
+
 void *__wrap_malloc( size_t size )
 {
-    void *ptr = inprocess_server ? ps5_heap_malloc( size ) : __real_malloc( size );
+    void *ptr = inprocess_server ? server_heap_alloc( size ) : __real_malloc( size );
     if (inprocess_server && !ptr && size) log_allocation_failure( "malloc", 1, size );
     return ptr;
 }
 
 void *__wrap_calloc( size_t count, size_t size )
 {
-    void *ptr = inprocess_server ? ps5_heap_calloc( count, size ) : __real_calloc( count, size );
-    if (inprocess_server && !ptr && count && size) log_allocation_failure( "calloc", count, size );
+    void *ptr;
+
+    if (!inprocess_server) return __real_calloc( count, size );
+    if (size && count > SIZE_MAX / size)
+    {
+        errno = ENOMEM;
+        return NULL;
+    }
+    if ((ptr = server_heap_alloc( count * size ))) memset( ptr, 0, count * size );
+    else if (count && size) log_allocation_failure( "calloc", count, size );
     return ptr;
 }
 
 void *__wrap_realloc( void *ptr, size_t size )
 {
-    if (inprocess_server)
+    size_t old;
+    void *copy;
+
+    if (!inprocess_server) return __real_realloc( ptr, size );
+    if (!ptr) return __wrap_malloc( size );
+    if ((old = server_heap_owns( ptr )))
     {
-        if (!ptr) return ps5_heap_malloc( size );
-        if (ps5_heap_owns( ptr )) return ps5_heap_realloc( ptr, size );
+        if (size <= old) return ptr;
+        if (!(copy = server_heap_alloc( size )))
+        {
+            log_allocation_failure( "realloc", 1, size );
+            return NULL;
+        }
+        memcpy( copy, ptr, old );
+        server_heap_release( ptr );
+        return copy;
     }
+    if (ps5_heap_owns( ptr )) return ps5_heap_realloc( ptr, size );
     return __real_realloc( ptr, size );
 }
 
 void __wrap_free( void *ptr )
 {
-    if (inprocess_server && ps5_heap_owns( ptr )) ps5_heap_free( ptr );
+    if (!ptr) return;
+    if (inprocess_server && server_heap_owns( ptr )) server_heap_release( ptr );
+    else if (inprocess_server && ps5_heap_owns( ptr )) ps5_heap_free( ptr );
     else __real_free( ptr );
 }
 
@@ -525,6 +770,7 @@ static void *inprocess_main( void *arg )
         fatal_error( "cannot create private title client thread\n" );
     }
     allocation_phase = "requests";
+    inprocess_heap_requests_started();
     main_loop();
     pthread_cleanup_pop( 1 );
     return NULL;
