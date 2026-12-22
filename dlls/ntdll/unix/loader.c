@@ -145,6 +145,10 @@ static void stub_syscall( const char *name )
 #define SYSCALL_STUB(name) static void name(void) { stub_syscall( #name ); }
 ALL_SYSCALL_STUBS
 
+#ifdef __PROSPERO__
+#include "ps5_syscall_args.h"
+#endif
+
 static void * const syscalls[] =
 {
 #define SYSCALL_ENTRY(id,name,args) name,
