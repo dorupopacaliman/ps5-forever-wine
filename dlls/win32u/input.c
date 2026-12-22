@@ -2475,6 +2475,9 @@ BOOL WINAPI NtUserGetCaretPos( POINT *pt )
 BOOL set_ime_composition_rect( HWND hwnd, RECT rect )
 {
     if (!NtUserIsWindow( hwnd )) return FALSE;
+#ifdef __PROSPERO__
+    ps5_title_text_input( 1, 3 );
+#endif
     NtUserMapWindowPoints( hwnd, 0, (POINT *)&rect, 2, 0 /* per-monitor DPI */ );
     rect = map_rect_virt_to_raw( rect, 0 /* per-monitor DPI */ );
     return user_driver->pSetIMECompositionRect( NtUserGetAncestor( hwnd, GA_ROOT ), rect );

@@ -31,8 +31,22 @@
 #include "ntuser_private.h"
 #include "immdev.h"
 #include "wine/debug.h"
+#ifdef __PROSPERO__
+#include "wine/ps5_title.h"
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(imm);
+
+#ifdef __PROSPERO__
+/* Tells the game's launcher about text input, so it can show the console's
+ * keyboard. Only the GPU parent has the callback. */
+void ps5_title_text_input( int active, int source )
+{
+    void (*report)( int, int );
+    if (__wine_ps5_is_title() && (report = __wine_ps5_get_vulkan_proc( "wineTextInput" )))
+        report( active, source );
+}
+#endif
 
 struct ime_update
 {
@@ -230,6 +244,10 @@ UINT WINAPI NtUserAssociateInputContext( HWND hwnd, HIMC ctx, ULONG flags )
         if (flags == IACE_DEFAULT) user_driver->pSetTextInputFocus( hwnd, TRUE );
         else if (!flags && !ctx) user_driver->pSetTextInputFocus( hwnd, FALSE );
     }
+#ifdef __PROSPERO__
+    /* A game may also hand its own context back, with no flags. */
+    if (flags != IACE_IGNORENOCONTEXT) ps5_title_text_input( !!ctx, 1 );
+#endif
     return ret;
 }
 
@@ -712,6 +730,9 @@ LRESULT ime_driver_call( HWND hwnd, enum wine_ime_call call, WPARAM wparam, LPAR
 void WINAPI NtUserNotifyIMEStatus( HWND hwnd, UINT status )
 {
     user_driver->pNotifyIMEStatus( hwnd, status );
+#ifdef __PROSPERO__
+    ps5_title_text_input( !!status, 2 );
+#endif
 }
 
 BOOL WINAPI ImmProcessKey( HWND hwnd, HKL hkl, UINT vkey, LPARAM key_data, DWORD unknown )
