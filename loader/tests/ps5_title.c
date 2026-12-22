@@ -1761,7 +1761,7 @@ static void test_write_coalescing(void)
 static void test_dirquery_spin(void)
 {
     struct wine_ps5_title_dirquery_spin state = {0};
-    unsigned int action, i;
+    unsigned int action, i, breaks = 0, reports = 0;
 
     for (i = 0; i < WINE_PS5_DIRQUERY_SPIN_THRESHOLD - 1; i++)
         assert( !wine_ps5_title_dirquery_spin( &state, 0x1234, 0 ) );
@@ -1772,17 +1772,38 @@ static void test_dirquery_spin(void)
     assert( wine_ps5_title_dirquery_spin( &state, 0x1234, 0 ) ==
             WINE_PS5_DIRQUERY_SPIN_DELAY );
 
+    /* The same spin is broken once, reported, and starts a new episode. */
+    for (i = WINE_PS5_DIRQUERY_SPIN_THRESHOLD + 2; i < WINE_PS5_DIRQUERY_BREAK_CALLS; i++)
+        assert( wine_ps5_title_dirquery_spin( &state, 0x1234, 0 ) == WINE_PS5_DIRQUERY_SPIN_DELAY );
+    assert( wine_ps5_title_dirquery_spin( &state, 0x1234, 0 ) ==
+            (WINE_PS5_DIRQUERY_BREAK | WINE_PS5_DIRQUERY_SPIN_REPORT) );
+    assert( state.calls == 0 && state.reports == 2 );
+    assert( !wine_ps5_title_dirquery_spin( &state, 0x1234, 0 ) );
+    assert( state.calls == 1 );
+
+    /* A changed key resets; a later episode is reported again, without a
+     * second mitigation marker. */
     assert( !wine_ps5_title_dirquery_spin( &state, 0x1234, 1 ) );
     assert( state.calls == 1 );
     for (i = 1; i < WINE_PS5_DIRQUERY_SPIN_THRESHOLD - 1; i++)
         assert( !wine_ps5_title_dirquery_spin( &state, 0x1234, 1 ) );
     assert( wine_ps5_title_dirquery_spin( &state, 0x1234, 1 ) ==
-            WINE_PS5_DIRQUERY_SPIN_DELAY );
-    assert( state.calls == WINE_PS5_DIRQUERY_SPIN_THRESHOLD );
+            (WINE_PS5_DIRQUERY_SPIN_DELAY | WINE_PS5_DIRQUERY_SPIN_REPORT) );
+    assert( state.calls == WINE_PS5_DIRQUERY_SPIN_THRESHOLD && state.reports == 3 );
+
+    /* Reports stop at the per-thread limit; breaking does not. */
+    for (i = 0; i < 20 * WINE_PS5_DIRQUERY_BREAK_CALLS; i++)
+    {
+        action = wine_ps5_title_dirquery_spin( &state, 0x9999, 0 );
+        if (action & WINE_PS5_DIRQUERY_BREAK) breaks++;
+        if (action & WINE_PS5_DIRQUERY_SPIN_REPORT) reports++;
+    }
+    assert( breaks == 20 && state.reports == WINE_PS5_DIRQUERY_REPORT_LIMIT );
+    assert( reports == WINE_PS5_DIRQUERY_REPORT_LIMIT - 3 );
 
     assert( !wine_ps5_title_dirquery_spin( &state, 0x5678, 1 ) );
-    assert( state.calls == 1 && state.reported && state.mitigation_reported );
-    puts( "ps5 dirquery spin: threshold, lifetime-once markers and key-reset delay PASS" );
+    assert( state.calls == 1 && state.mitigation_reported );
+    puts( "ps5 dirquery spin: threshold, per-episode reports, report limit, break and key-reset PASS" );
 }
 
 static void test_sealed_open_protection(void)

@@ -786,18 +786,33 @@ static inline int wine_ps5_title_game_image( const char *dos, const char *unix_i
 #define WINE_PS5_DIRQUERY_SPIN_REPORT 0x01
 #define WINE_PS5_DIRQUERY_SPIN_DELAY 0x02
 #define WINE_PS5_DIRQUERY_MITIGATION_REPORT 0x04
+#define WINE_PS5_DIRQUERY_BREAK 0x08
+/* About five seconds of throttled spinning after the threshold. */
+#define WINE_PS5_DIRQUERY_BREAK_CALLS (WINE_PS5_DIRQUERY_SPIN_THRESHOLD + 5000)
+#define WINE_PS5_DIRQUERY_REPORT_LIMIT 16
 
 struct wine_ps5_title_dirquery_spin
 {
     uintptr_t handle;
     uint32_t index;
     uint32_t calls;
-    unsigned int reported : 1;
+    /* Same size as before: ntdll_thread_data fields after it keep their offsets. */
+    unsigned int reports : 5;
     unsigned int mitigation_reported : 1;
 };
 
-/* Track one thread's consecutive input key. Reporting is lifetime-once for
- * that thread, while changing either key immediately stops the delay. */
+/* The previous NtQueryDirectoryObject call on this thread, for spin reports. */
+struct wine_ps5_title_dirquery_last
+{
+    uintptr_t context;
+    uint32_t status, used, written, readback;
+};
+
+/* Track one thread's consecutive input key. Each spin episode is reported
+ * when it starts throttling and when it is broken, up to a per-thread
+ * limit. A spin is broken after WINE_PS5_DIRQUERY_BREAK_CALLS identical
+ * calls: the caller gets STATUS_NO_MORE_ENTRIES once and the count resets.
+ * Changing either key immediately stops the delay. */
 static inline unsigned int wine_ps5_title_dirquery_spin( struct wine_ps5_title_dirquery_spin *state,
                                                          uintptr_t handle, uint32_t index )
 {
@@ -813,15 +828,26 @@ static inline unsigned int wine_ps5_title_dirquery_spin( struct wine_ps5_title_d
 
     if (state->calls < WINE_PS5_DIRQUERY_SPIN_THRESHOLD) return 0;
     action |= WINE_PS5_DIRQUERY_SPIN_DELAY;
-    if (!state->reported)
+    if (state->calls == WINE_PS5_DIRQUERY_SPIN_THRESHOLD &&
+        state->reports < WINE_PS5_DIRQUERY_REPORT_LIMIT)
     {
-        state->reported = 1;
+        state->reports++;
         action |= WINE_PS5_DIRQUERY_SPIN_REPORT;
     }
     if (!state->mitigation_reported)
     {
         state->mitigation_reported = 1;
         action |= WINE_PS5_DIRQUERY_MITIGATION_REPORT;
+    }
+    if (state->calls >= WINE_PS5_DIRQUERY_BREAK_CALLS)
+    {
+        action = WINE_PS5_DIRQUERY_BREAK;
+        if (state->reports < WINE_PS5_DIRQUERY_REPORT_LIMIT)
+        {
+            state->reports++;
+            action |= WINE_PS5_DIRQUERY_SPIN_REPORT;
+        }
+        state->calls = 0;
     }
     return action;
 }
