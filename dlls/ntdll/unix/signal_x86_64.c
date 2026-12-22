@@ -1220,6 +1220,34 @@ static inline ucontext_t *init_handler( void *sigcontext )
 }
 
 
+#ifdef __PROSPERO__
+/***********************************************************************
+ *           native_thread_fault
+ *
+ * The title runs native threads (voice, menus) that have no TEB, and the code
+ * below would crash on them and hide the original fault. Log it, restore the
+ * default action and return: the instruction faults again, so the system's
+ * crash report describes the real one. (Not for SIGTRAP, which would resume
+ * after the breakpoint.) Call this before init_handler; WoW64 processes have
+ * no such threads and need %fs restored first.
+ */
+static BOOL native_thread_fault( int signal, const siginfo_t *siginfo, void *sigcontext )
+{
+    struct sigaction sig_act = { .sa_handler = SIG_DFL };
+    char line[192];
+
+    if (fs32_sel || NtCurrentTeb()) return FALSE;
+    snprintf( line, sizeof(line), "wine: title native thread fault signal=%d code=%d address=%p rip=%#lx rsp=%#lx\n",
+              signal, siginfo->si_code, siginfo->si_addr, (unsigned long)RIP_sig((ucontext_t *)sigcontext),
+              (unsigned long)RSP_sig((ucontext_t *)sigcontext) );
+    sceKernelDebugOutText( 0, line );
+    sigemptyset( &sig_act.sa_mask );
+    sigaction( signal, &sig_act, NULL );
+    return TRUE;
+}
+#endif
+
+
 /***********************************************************************
  *           leave_handler
  */
@@ -3063,6 +3091,9 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         trace_raw = ((volatile XSAVE_FORMAT *)FPU_sig((ucontext_t *)sigcontext))->MxCsr;
     }
 #endif
+#ifdef __PROSPERO__
+    if (native_thread_fault( signal, siginfo, sigcontext )) return;
+#endif
     ucontext = init_handler( sigcontext );
 
     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
@@ -3240,9 +3271,15 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  */
 static void fpe_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *ucontext = init_handler( sigcontext );
-    EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(ucontext) };
+    ucontext_t *ucontext;
+    EXCEPTION_RECORD rec = { 0 };
     struct xcontext context;
+
+#ifdef __PROSPERO__
+    if (native_thread_fault( signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
+    rec.ExceptionAddress = (void *)RIP_sig(ucontext);
 
     save_context( &context, sigcontext );
 
@@ -3316,8 +3353,13 @@ static void int_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  */
 static void abrt_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *ucontext = init_handler( sigcontext );
+    ucontext_t *ucontext;
     EXCEPTION_RECORD rec = { EXCEPTION_WINE_ASSERTION, EXCEPTION_NONCONTINUABLE };
+
+#ifdef __PROSPERO__
+    if (native_thread_fault( signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
 
     setup_exception( ucontext, &rec );
 }
