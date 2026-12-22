@@ -43,6 +43,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(imm);
 void ps5_title_text_input( int active, int source )
 {
     void (*report)( int, int );
+    /* World of Warcraft enables the IME once more as it closes, after it has
+     * unregistered its crash handler. */
+    if (NtCurrentTeb()->Peb->WerRegistrationData) active = 0;
     if (__wine_ps5_is_title() && (report = __wine_ps5_get_vulkan_proc( "wineTextInput" )))
         report( active, source );
 }
