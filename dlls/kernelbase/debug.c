@@ -837,6 +837,7 @@ HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerRegisterMemoryBlock( void *block, DWOR
 HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerRegisterRuntimeExceptionModule( const WCHAR *dll, void *context )
 {
     FIXME( "(%s, %p) stub\n", debugstr_w(dll), context );
+    NtCurrentTeb()->Peb->WerRegistrationData = NULL;
     return S_OK;
 }
 
@@ -887,6 +888,8 @@ HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerUnregisterMemoryBlock( void *block )
 HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerUnregisterRuntimeExceptionModule( const WCHAR *dll, void *context )
 {
     FIXME( "(%s, %p) stub\n", debugstr_w(dll), context );
+    /* A game does this as it closes: see ps5_title_text_input() in win32u. */
+    NtCurrentTeb()->Peb->WerRegistrationData = (void *)~(ULONG_PTR)0;
     return S_OK;
 }
 
