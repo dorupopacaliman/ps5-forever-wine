@@ -141,6 +141,7 @@ struct ntdll_thread_data
     struct ps5_title_wait_scope *wait_scope;
     uint64_t wait_block_started;
     struct ps5_title_map_sample *map_sample;
+    struct wine_ps5_title_dirquery_last dirquery_last; /* last: keeps earlier offsets */
 #endif
 };
 

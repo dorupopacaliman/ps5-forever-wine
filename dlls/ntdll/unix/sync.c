@@ -2062,8 +2062,11 @@ static size_t title_dirquery_append( char *buffer, size_t size, size_t pos, cons
 }
 
 
-static void title_log_dirquery_spin( ULONG index, unsigned int calls )
+static void title_log_dirquery_spin( ULONG index, unsigned int calls, const ULONG *context,
+                                     BOOLEAN restart, int broken )
 {
+    const struct wine_ps5_title_dirquery_spin *spin = &ntdll_get_thread_data()->dirquery_spin;
+    const struct wine_ps5_title_dirquery_last *last = &ntdll_get_thread_data()->dirquery_last;
     struct ps5_title_stack_address addresses[TITLE_DIRQUERY_STACK_FRAMES];
     ULONG_PTR low = (ULONG_PTR)NtCurrentTeb()->Tib.StackLimit;
     ULONG_PTR high = (ULONG_PTR)NtCurrentTeb()->Tib.StackBase;
@@ -2085,8 +2088,13 @@ static void title_log_dirquery_spin( ULONG index, unsigned int calls )
     virtual_resolve_title_pe_modules( addresses, count );
 
     pos = title_dirquery_append( line, sizeof(line), 0,
-                                 "title dirquery spin tid=%04x index=%u calls=%u caller=",
-                                 title_dirquery_tid(), index, calls );
+                                 "title dirquery %s tid=%04x index=%u calls=%u restart=%u ctx_ptr=%p "
+                                 "ctx_now=%u last_ctx_ptr=%p last_status=%#x last_used=%u "
+                                 "last_written=%u last_readback=%u report=%u caller=",
+                                 broken ? "break" : "spin", title_dirquery_tid(), index, calls,
+                                 restart, context, context ? *context : 0, (void *)last->context,
+                                 last->status, last->used, last->written, last->readback,
+                                 spin->reports );
     if (!count)
         pos = title_dirquery_append( line, sizeof(line), pos, "unavailable" );
     for (i = 0; i < count; i++)
@@ -2133,9 +2141,21 @@ NTSTATUS WINAPI NtQueryDirectoryObject( HANDLE handle, DIRECTORY_BASIC_INFORMATI
         struct wine_ps5_title_dirquery_spin *spin = &ntdll_get_thread_data()->dirquery_spin;
         unsigned int spin_action;
 
+        unsigned int calls;
+
         spin_action = wine_ps5_title_dirquery_spin( spin, (uintptr_t)handle, index );
+        calls = spin_action & WINE_PS5_DIRQUERY_BREAK ? WINE_PS5_DIRQUERY_BREAK_CALLS : spin->calls;
         if (spin_action & WINE_PS5_DIRQUERY_SPIN_REPORT)
-            title_log_dirquery_spin( index, spin->calls );
+            title_log_dirquery_spin( index, calls, context, restart,
+                                     !!(spin_action & WINE_PS5_DIRQUERY_BREAK) );
+        /* An identical query repeated this long cannot be making progress:
+         * end the enumeration instead of hanging the caller forever. */
+        if (spin_action & WINE_PS5_DIRQUERY_BREAK)
+        {
+            if (ret_size) *ret_size = sizeof(*buffer);
+            if (size >= sizeof(*buffer)) memset( buffer, 0, sizeof(*buffer) );
+            return STATUS_NO_MORE_ENTRIES;
+        }
         if (spin_action & WINE_PS5_DIRQUERY_MITIGATION_REPORT)
             title_log_dirquery_mitigation( index );
         /* Preserve enumeration results and context exactly; only cap a proven
@@ -2233,6 +2253,18 @@ NTSTATUS WINAPI NtQueryDirectoryObject( HANDLE handle, DIRECTORY_BASIC_INFORMATI
 
     *context = index + used_count;
     if (ret_size) *ret_size = strpool_head;
+#ifdef __PROSPERO__
+    if (__wine_ps5_is_title())
+    {
+        struct wine_ps5_title_dirquery_last *last = &ntdll_get_thread_data()->dirquery_last;
+
+        last->context = (uintptr_t)context;
+        last->status = status;
+        last->used = used_count;
+        last->written = index + used_count;
+        last->readback = *(volatile ULONG *)context;
+    }
+#endif
     return status;
 }
 
