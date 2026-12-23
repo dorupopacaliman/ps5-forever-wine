@@ -3,5 +3,7 @@ UNIXLIB = wineps5audio.so
 UNIX_LIBS = $(PTHREAD_LIBS)
 
 SOURCES = \
+	bridge.c \
+	capture.c \
 	mixer.c \
 	ps5audio.c
