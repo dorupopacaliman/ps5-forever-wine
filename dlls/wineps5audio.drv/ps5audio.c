@@ -11,9 +11,12 @@
  * (LGPL-2.1-or-later); console calls stay behind Wine's trusted title ABI.
  *
  * One render endpoint mixes every started stream into 256-frame, 48-kHz,
- * signed-16 stereo grains.  There is no capture endpoint.  A game parent is
- * paced by sceAudioOutOutput; a title child without the parent-only callback
- * exposes the same endpoint but discards and clock-paces grains silently.
+ * signed-16 stereo grains.  A game parent is paced by sceAudioOutOutput; a
+ * title child has no console port, so it is paced by the clock and hands its
+ * grains to the parent (bridge.h), which mixes them into the game's sound.
+ *
+ * One capture endpoint is the controller's microphone.  The parent reads it,
+ * only while some process records, and shares it over the same bridge.
  */
 #if 0
 #pragma makedep unix
@@ -28,6 +31,7 @@
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
+#include <unistd.h>
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -42,12 +46,15 @@
 #include "wine/ps5_title.h"
 #include "wine/unixlib.h"
 
+#include "bridge.h"
+#include "capture.h"
 #include "mixer.h"
 #include "unixlib.h"
 
 struct ps5_stream
 {
     struct ps5_stream *next;
+    EDataFlow flow;
     WAVEFORMATEX *fmt;
     AUDCLNT_SHAREMODE share;
     UINT flags;
@@ -61,7 +68,11 @@ struct ps5_stream
 
     BYTE *local_buffer, *tmp_buffer;
     INT32 getbuf_last;
+    /* A recording stream uses only the format and the ring's position here. */
     struct ps5_audio_mix_stream mix;
+
+    struct ps5_audio_capture *capture;
+    UINT64 mic_position, mic_heard, silence_from;
 };
 
 static const GUID subtype_pcm =
@@ -73,7 +84,9 @@ static const PROPERTYKEY physical_speakers_key =
 static const REFERENCE_TIME default_period = 100000;
 static const REFERENCE_TIME minimum_period = 50000;
 static const char device_name[] = "ps5audio";
+static const char mic_device_name[] = "ps5mic";
 static const WCHAR endpoint_name[] = {'P','S','5',' ','T','i','t','l','e',' ','A','u','d','i','o',0};
+static const WCHAR mic_endpoint_name[] = {'D','u','a','l','S','e','n','s','e',0};
 
 static ULONG_PTR zero_bits;
 static pthread_mutex_t ps5_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -82,8 +95,10 @@ static sigset_t ps5_signals;
 static struct ps5_stream *ps5_streams;
 static struct ps5_stream *ps5_mixer_owner;
 static BOOL ps5_shutdown;
-/* -1: not attempted; 0: clocked silent sink; 1: real parent port. */
+/* -1: not attempted; 0: no console port, paced by the clock; 1: real parent port. */
 static int ps5_port = -1;
+/* Shared with every other title process; NULL when it could not be mapped. */
+static struct ps5_bridge *ps5_bridge;
 
 static BOOL profile_blocking( BOOL blocking )
 {
@@ -181,12 +196,75 @@ static BOOL port_available(void)
     return TRUE;
 }
 
-static int output_grain( const int16_t *grain )
+/* 0: the console paced this grain. Otherwise the clock must; waiting is then
+ * the number of grains the parent has not played yet, or -1 without a parent. */
+static int output_grain( const int16_t *grain, UINT64 now, int *waiting )
 {
+    static int slot = -1;
+
+    *waiting = -1;
 #ifdef __PROSPERO__
     if (ps5_port > 0) return __wine_ps5_audio_output( grain ) < 0 ? -1 : 0;
 #endif
+    if (ps5_bridge) *waiting = ps5_bridge_play( ps5_bridge, &slot, getpid(), grain, now );
     return 1;
+}
+
+/* Runs on the parent's mixer thread, between two grains. The callback never
+ * blocks: the native title reads the microphone on a thread of its own. */
+static void share_microphone( UINT64 now )
+{
+#ifdef __PROSPERO__
+    static BOOL open;
+    BOOL wanted = ps5_bridge_mic_wanted( ps5_bridge, now );
+    int16_t samples[PS5_AUDIO_GRAIN];
+    int count;
+
+    if (!wanted && !open) return;
+    open = wanted;
+    while ((count = __wine_ps5_microphone( samples, ARRAY_SIZE(samples), wanted )) > 0)
+        ps5_bridge_write_mic( ps5_bridge, samples, count );
+#endif
+}
+
+/* The section lives as long as a process has it open; the handle and view are
+ * kept until exit. Two threads may race here: the loser unmaps its view. */
+static void map_bridge(void)
+{
+    static const WCHAR section_name[] =
+        {'\\','B','a','s','e','N','a','m','e','d','O','b','j','e','c','t','s','\\',
+         '_','_','w','i','n','e','p','s','5','a','u','d','i','o','_','b','r','i','d','g','e',0};
+    UNICODE_STRING name = { sizeof(section_name) - sizeof(WCHAR), sizeof(section_name), (WCHAR *)section_name };
+    struct ps5_bridge *expected = NULL;
+    OBJECT_ATTRIBUTES attr;
+    LARGE_INTEGER bytes;
+    HANDLE section;
+    void *view = NULL;
+    SIZE_T size = 0;
+    NTSTATUS status;
+
+    if (__atomic_load_n( &ps5_bridge, __ATOMIC_ACQUIRE ) || !title_process()) return;
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE | OBJ_OPENIF, 0, NULL );
+    bytes.QuadPart = sizeof(*ps5_bridge);
+    status = NtCreateSection( &section, SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_QUERY, &attr,
+                              &bytes, PAGE_READWRITE, SEC_COMMIT, NULL );
+    if (!NT_ERROR(status))
+    {
+        status = NtMapViewOfSection( section, NtCurrentProcess(), &view, zero_bits, 0, NULL,
+                                     &size, ViewUnmap, 0, PAGE_READWRITE );
+        if (NT_ERROR(status)) NtClose( section );
+        else if (size < sizeof(*ps5_bridge) ||
+                 !__atomic_compare_exchange_n( &ps5_bridge, &expected, view, FALSE,
+                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+        {
+            NtUnmapViewOfSection( NtCurrentProcess(), view );
+            NtClose( section );
+            if (expected) return;
+            status = STATUS_INVALID_VIEW_SIZE;
+        }
+    }
+    MESSAGE( "wine: title audio bridge status=%08x bytes=%u role=%s\n", (unsigned int)status,
+             (unsigned int)sizeof(*ps5_bridge), ps5_port > 0 ? "parent" : "child" );
 }
 
 static NTSTATUS ps5_not_implemented( void *args )
@@ -259,7 +337,9 @@ static struct ps5_stream *handle_get_stream( stream_handle handle )
 
 static BOOL is_device( const char *device, EDataFlow flow )
 {
-    return flow == eRender && device && !strcmp( device, device_name );
+    if (!device) return FALSE;
+    if (flow == eCapture) return !strcmp( device, mic_device_name );
+    return flow == eRender && !strcmp( device, device_name );
 }
 
 static NTSTATUS ps5_test_connect( void *args )
@@ -273,11 +353,17 @@ static NTSTATUS ps5_test_connect( void *args )
 static NTSTATUS ps5_get_endpoint_ids( void *args )
 {
     struct get_endpoint_ids_params *params = args;
-    unsigned int count = params->flow == eRender && port_available() ? 1 : 0;
+    /* Recording goes through the bridge, which only title processes have. */
+    BOOL capture = params->flow == eCapture;
+    const WCHAR *name = capture ? mic_endpoint_name : endpoint_name;
+    const char *device = capture ? mic_device_name : device_name;
+    unsigned int name_size = capture ? sizeof(mic_endpoint_name) : sizeof(endpoint_name);
+    unsigned int device_size = capture ? sizeof(mic_device_name) : sizeof(device_name);
+    unsigned int count = port_available() && (!capture || title_process()) ? 1 : 0;
     unsigned int offset, needed;
 
     offset = needed = count * sizeof(*params->endpoints);
-    if (count) needed += sizeof(endpoint_name) + ((sizeof(device_name) + 1) & ~1);
+    if (count) needed += name_size + ((device_size + 1) & ~1);
     params->num = count;
     params->default_idx = 0;
     if (needed > params->size)
@@ -289,10 +375,10 @@ static NTSTATUS ps5_get_endpoint_ids( void *args )
     if (count)
     {
         params->endpoints[0].name = offset;
-        memcpy( (char *)params->endpoints + offset, endpoint_name, sizeof(endpoint_name) );
-        offset += sizeof(endpoint_name);
+        memcpy( (char *)params->endpoints + offset, name, name_size );
+        offset += name_size;
         params->endpoints[0].device = offset;
-        memcpy( (char *)params->endpoints + offset, device_name, sizeof(device_name) );
+        memcpy( (char *)params->endpoints + offset, device, device_size );
     }
     params->result = S_OK;
     return STATUS_SUCCESS;
@@ -349,6 +435,7 @@ static void free_stream( struct ps5_stream *stream )
     size = 0;
     if (stream->tmp_buffer)
         NtFreeVirtualMemory( NtCurrentProcess(), (void **)&stream->tmp_buffer, &size, MEM_RELEASE );
+    free( stream->capture );
     free( stream->fmt );
     free( stream );
 }
@@ -359,7 +446,7 @@ static NTSTATUS ps5_create_stream( void *args )
     WAVEFORMATEXTENSIBLE *format_copy;
     struct ps5_audio_format format;
     struct ps5_stream *stream;
-    int period_frames, period_output_frames, buffer_frames;
+    int period_frames, period_output_frames, buffer_frames, ring_frames;
     sigset_t saved;
     SIZE_T size;
 
@@ -369,6 +456,7 @@ static NTSTATUS ps5_create_stream( void *args )
         return STATUS_SUCCESS;
     }
     if (FAILED(params->result = mixer_format( params->fmt, &format ))) return STATUS_SUCCESS;
+    map_bridge();
     if (!(stream = calloc( 1, sizeof(*stream) )))
     {
         params->result = E_OUTOFMEMORY;
@@ -404,7 +492,21 @@ static NTSTATUS ps5_create_stream( void *args )
     stream->period_frames = period_frames;
     stream->period_output_frames = period_output_frames;
     stream->bufsize_frames = buffer_frames;
-    size = (SIZE_T)stream->bufsize_frames * params->fmt->nBlockAlign;
+    stream->flow = params->flow;
+    ring_frames = buffer_frames;
+    if (stream->flow == eCapture)
+    {
+        /* The microphone delivers 16 ms at a time, and late when the console
+         * is busy: hold more than the program asked for. */
+        ring_frames = max( ring_frames, (int)params->fmt->nSamplesPerSec / 4 );
+        if (!(stream->capture = malloc( sizeof(*stream->capture) )))
+        {
+            params->result = E_OUTOFMEMORY;
+            goto failed;
+        }
+        ps5_audio_capture_init( stream->capture, &format, PS5_BRIDGE_MIC_RATE );
+    }
+    size = (SIZE_T)ring_frames * params->fmt->nBlockAlign;
     if (NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&stream->local_buffer,
                                  zero_bits, &size, MEM_COMMIT, PAGE_READWRITE ))
     {
@@ -412,7 +514,7 @@ static NTSTATUS ps5_create_stream( void *args )
         goto failed;
     }
     if (ps5_audio_mix_stream_init( &stream->mix, &format, stream->local_buffer,
-                                   stream->bufsize_frames ) != PS5_AUDIO_MIX_OK)
+                                   ring_frames ) != PS5_AUDIO_MIX_OK)
     {
         params->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
         goto failed;
@@ -420,10 +522,13 @@ static NTSTATUS ps5_create_stream( void *args )
     stream->share = params->share;
     stream->flags = params->flags;
 
-    ps5_enter( &saved );
-    stream->next = ps5_streams;
-    ps5_streams = stream;
-    ps5_leave( &saved );
+    if (stream->flow == eRender)
+    {
+        ps5_enter( &saved );
+        stream->next = ps5_streams;
+        ps5_streams = stream;
+        ps5_leave( &saved );
+    }
     *params->channel_count = params->fmt->nChannels;
     *params->stream = (stream_handle)(UINT_PTR)stream;
     params->result = S_OK;
@@ -486,6 +591,9 @@ static void sleep_ns( UINT64 ns )
     profile_blocking( previous_blocking );
 }
 
+/* One grain lasts 5.33 ms. */
+#define GRAIN_NS ((INT64)PS5_AUDIO_GRAIN * 1000000000 / PS5_AUDIO_RATE)
+
 static void mixer_loop( struct ps5_stream *owner )
 {
     static float accumulator[2 * PS5_AUDIO_GRAIN];
@@ -495,18 +603,29 @@ static void mixer_loop( struct ps5_stream *owner )
     UINT64 epoch = 0, frames = 0, grains = 0, underruns = 0, failures = 0, next_report = 0;
     unsigned int event_count, playing, i;
     UINT64 now, due;
+    INT64 correction = 0;
     sigset_t saved;
-    int status;
+    int status, waiting;
 
     ps5_enter( &saved );
     while (!ps5_shutdown && !owner->timer_quit)
     {
+        struct ps5_bridge *bridge = ps5_port > 0 ? ps5_bridge : NULL;
+
         playing = 0;
         for (stream = ps5_streams; stream; stream = stream->next) playing += stream->playing;
-        if (!playing)
+        if (!playing && !(bridge && (ps5_bridge_playing( bridge ) ||
+                                     ps5_bridge_mic_wanted( bridge, monotonic_ns() ))))
         {
-            wait_for_mixer();
             epoch = 0;
+            if (!bridge) wait_for_mixer();
+            else
+            {
+                /* A child cannot wake this thread: look again soon. */
+                ps5_leave( &saved );
+                sleep_ns( 20000000 );
+                ps5_enter( &saved );
+            }
             continue;
         }
 
@@ -527,26 +646,40 @@ static void mixer_loop( struct ps5_stream *owner )
         ps5_leave( &saved );
 
         for (i = 0; i < event_count; i++) NtSetEvent( events[i], NULL );
-        ps5_audio_mix_store( accumulator, grain, PS5_AUDIO_GRAIN );
         now = monotonic_ns();
+        if (bridge)
+        {
+            ps5_bridge_mix( bridge, accumulator );
+            share_microphone( now );
+        }
+        ps5_audio_mix_store( accumulator, grain, PS5_AUDIO_GRAIN );
         if (!epoch)
         {
             epoch = now;
             frames = 0;
+            correction = 0;
         }
-        status = output_grain( grain );
+        status = output_grain( grain, now, &waiting );
+        /* A child follows the parent's speed, not only its own clock: lean on
+         * the number of waiting grains, by at most a quarter of a grain. */
+        if (waiting >= 0)
+        {
+            INT64 step = (waiting - PS5_BRIDGE_TARGET) * GRAIN_NS / 64;
+            correction += max( -GRAIN_NS / 4, min( GRAIN_NS / 4, step ));
+        }
         frames += PS5_AUDIO_GRAIN;
         grains++;
         if (status < 0) failures++;
 
         now = monotonic_ns();
-        due = epoch + frames * 1000000000 / PS5_AUDIO_RATE;
+        due = epoch + frames * 1000000000 / PS5_AUDIO_RATE + correction;
         if (status && due > now) sleep_ns( due - now );
         else if (!status && due > now + 60000000) sleep_ns( due - now - 40000000 );
         else if (now > due + 250000000)
         {
             epoch = now;
             frames = 0;
+            correction = 0;
         }
         if (ps5_port > 0)
         {
@@ -577,6 +710,11 @@ static NTSTATUS ps5_start( void *args )
         return leave_result( &saved, &params->result, AUDCLNT_E_EVENTHANDLE_NOT_SET );
     if (stream->playing)
         return leave_result( &saved, &params->result, AUDCLNT_E_NOT_STOPPED );
+    if (stream->flow == eCapture)
+    {
+        stream->mic_heard = stream->silence_from = monotonic_ns();
+        if (ps5_bridge) stream->mic_position = ps5_bridge_mic_position( ps5_bridge );
+    }
     stream->playing = TRUE;
     stream->since_event = 0;
     pthread_cond_broadcast( &ps5_started );
@@ -610,7 +748,102 @@ static NTSTATUS ps5_reset( void *args )
     stream->last_pos_frames = 0;
     stream->since_event = 0;
     ps5_audio_mix_stream_reset( &stream->mix );
+    if (stream->capture) ps5_audio_capture_reset( stream->capture );
     return leave_result( &saved, &params->result, S_OK );
+}
+
+/* samples is NULL for silence. */
+static void record_samples( struct ps5_stream *stream, const int16_t *samples, UINT32 count )
+{
+    struct ps5_audio_mix_stream *ring = &stream->mix;
+
+    while (count)
+    {
+        UINT32 at = (ring->offset + ring->held) % ring->capacity, taken = count;
+
+        if (ring->held == ring->capacity)
+        {
+            /* The program stopped reading. Drop the oldest packet, unless it
+             * is looking at it right now. */
+            if (stream->getbuf_last) return;
+            ring->offset = (ring->offset + stream->period_frames) % ring->capacity;
+            ring->held -= stream->period_frames;
+        }
+        ring->held += ps5_audio_capture_convert( stream->capture, samples, &taken,
+                                                 stream->local_buffer + (SIZE_T)at * stream->fmt->nBlockAlign,
+                                                 min( ring->capacity - ring->held, ring->capacity - at ));
+        if (samples) samples += taken;
+        count -= taken;
+    }
+}
+
+/* Every recording stream has a timer thread of its own. */
+static void capture_loop( struct ps5_stream *stream )
+{
+    int16_t samples[PS5_AUDIO_GRAIN];
+    UINT64 now, heard = 0, silent = 0, next_report = 0;
+    UINT32 count, i;
+    int peak = 0;
+    sigset_t saved;
+
+    MESSAGE( "wine: title audio record rate=%u channels=%u bits=%u bridge=%u\n",
+             (unsigned int)stream->fmt->nSamplesPerSec, stream->fmt->nChannels,
+             stream->fmt->wBitsPerSample, !!ps5_bridge );
+    ps5_enter( &saved );
+    while (!ps5_shutdown && !stream->timer_quit)
+    {
+        HANDLE event = NULL;
+        BOOL report = FALSE;
+
+        if (!stream->playing)
+        {
+            wait_for_mixer();
+            continue;
+        }
+        now = monotonic_ns();
+        if (ps5_bridge)
+        {
+            ps5_bridge_want_mic( ps5_bridge, now );
+            while ((count = ps5_bridge_read_mic( ps5_bridge, &stream->mic_position,
+                                                 samples, ARRAY_SIZE(samples) )))
+            {
+                for (i = 0; i < count; i++) peak = max( peak, samples[i] < 0 ? -samples[i] : samples[i] );
+                record_samples( stream, samples, count );
+                stream->mic_heard = stream->silence_from = now;
+                heard += count;
+            }
+        }
+        /* A microphone that is missing or not open yet still has to deliver:
+         * programs wait for its events. */
+        if (now > stream->mic_heard + 100000000)
+        {
+            count = (now - stream->silence_from) * PS5_BRIDGE_MIC_RATE / 1000000000;
+            record_samples( stream, NULL, count );
+            stream->silence_from += (UINT64)count * 1000000000 / PS5_BRIDGE_MIC_RATE;
+            silent += count;
+        }
+        if (stream->mix.held >= stream->period_frames) event = stream->event;
+        if (now >= next_report)
+        {
+            report = !!next_report;
+            next_report = now + (UINT64)10 * 1000000000;
+        }
+        ps5_leave( &saved );
+
+        if (event) NtSetEvent( event, NULL );
+        if (report)
+        {
+            /* The level only: never what was said. */
+            MESSAGE( "wine: title audio record summary heard=%llu silent=%llu peak=%d\n",
+                     (unsigned long long)heard, (unsigned long long)silent, peak );
+            peak = 0;
+        }
+        sleep_ns( 5000000 );
+        ps5_enter( &saved );
+    }
+    ps5_leave( &saved );
+    MESSAGE( "wine: title audio record end heard=%llu silent=%llu peak=%d\n",
+             (unsigned long long)heard, (unsigned long long)silent, peak );
 }
 
 static NTSTATUS ps5_timer_loop( void *args )
@@ -619,6 +852,11 @@ static NTSTATUS ps5_timer_loop( void *args )
     struct ps5_stream *stream = handle_get_stream( params->stream );
     sigset_t saved;
 
+    if (stream->flow == eCapture)
+    {
+        capture_loop( stream );
+        return STATUS_SUCCESS;
+    }
     /* mmdevapi supplies one timer thread per stream. Exactly one is elected
      * to mix all streams; the others sleep and can take over when its stream
      * is released. No waiting thread allocates or touches a grain. */
@@ -742,17 +980,79 @@ static NTSTATUS ps5_release_render_buffer( void *args )
 static NTSTATUS ps5_get_capture_buffer( void *args )
 {
     struct get_capture_buffer_params *params = args;
+    struct ps5_stream *stream = handle_get_stream( params->stream );
+    UINT32 frames = stream->period_frames, first;
+    SIZE_T size, block = stream->fmt->nBlockAlign;
+    sigset_t saved;
+    BYTE *from;
 
-    params->result = AUDCLNT_E_WRONG_ENDPOINT_TYPE;
-    return STATUS_SUCCESS;
+    if (stream->flow != eCapture)
+    {
+        params->result = AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+        return STATUS_SUCCESS;
+    }
+    ps5_enter( &saved );
+    if (stream->getbuf_last)
+        return leave_result( &saved, &params->result, AUDCLNT_E_OUT_OF_ORDER );
+    *params->flags = 0;
+    if (stream->mix.held < frames)
+    {
+        *params->frames = 0;
+        return leave_result( &saved, &params->result, AUDCLNT_S_BUFFER_EMPTY );
+    }
+    from = stream->local_buffer + stream->mix.offset * block;
+    first = stream->mix.capacity - stream->mix.offset;
+    if (first < frames)
+    {
+        if (!stream->tmp_buffer)
+        {
+            size = frames * block;
+            if (NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&stream->tmp_buffer,
+                                         zero_bits, &size, MEM_COMMIT, PAGE_READWRITE ))
+            {
+                stream->tmp_buffer = NULL;
+                return leave_result( &saved, &params->result, E_OUTOFMEMORY );
+            }
+        }
+        memcpy( stream->tmp_buffer, from, first * block );
+        memcpy( stream->tmp_buffer + first * block, stream->local_buffer, (frames - first) * block );
+        from = stream->tmp_buffer;
+    }
+    *params->data = from;
+    *params->frames = stream->getbuf_last = frames;
+    if (params->devpos) *params->devpos = stream->written_frames;
+    if (params->qpcpos)
+    {
+        LARGE_INTEGER stamp, frequency;
+        NtQueryPerformanceCounter( &stamp, &frequency );
+        *params->qpcpos = stamp.QuadPart * (INT64)10000000 / frequency.QuadPart;
+    }
+    return leave_result( &saved, &params->result, S_OK );
 }
 
 static NTSTATUS ps5_release_capture_buffer( void *args )
 {
     struct release_capture_buffer_params *params = args;
+    struct ps5_stream *stream = handle_get_stream( params->stream );
+    UINT32 done = params->done;
+    sigset_t saved;
 
-    params->result = AUDCLNT_E_WRONG_ENDPOINT_TYPE;
-    return STATUS_SUCCESS;
+    if (stream->flow != eCapture)
+    {
+        params->result = AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+        return STATUS_SUCCESS;
+    }
+    ps5_enter( &saved );
+    if (done && !stream->getbuf_last)
+        return leave_result( &saved, &params->result, AUDCLNT_E_OUT_OF_ORDER );
+    if (done && done != stream->getbuf_last)
+        return leave_result( &saved, &params->result, AUDCLNT_E_INVALID_SIZE );
+    /* 0 frames: the program takes the same packet again later. */
+    stream->mix.offset = (stream->mix.offset + done) % stream->mix.capacity;
+    stream->mix.held -= done;
+    stream->written_frames += done;
+    stream->getbuf_last = 0;
+    return leave_result( &saved, &params->result, S_OK );
 }
 
 static NTSTATUS ps5_is_format_supported( void *args )
@@ -778,14 +1078,14 @@ static NTSTATUS ps5_get_mix_format( void *args )
         return STATUS_SUCCESS;
     }
     fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    fmt->Format.nChannels = 2;
+    fmt->Format.nChannels = params->flow == eCapture ? 1 : 2;
     fmt->Format.nSamplesPerSec = PS5_AUDIO_RATE;
     fmt->Format.wBitsPerSample = 32;
-    fmt->Format.nBlockAlign = 8;
-    fmt->Format.nAvgBytesPerSec = PS5_AUDIO_RATE * 8;
+    fmt->Format.nBlockAlign = 4 * fmt->Format.nChannels;
+    fmt->Format.nAvgBytesPerSec = PS5_AUDIO_RATE * fmt->Format.nBlockAlign;
     fmt->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
     fmt->Samples.wValidBitsPerSample = 32;
-    fmt->dwChannelMask = KSAUDIO_SPEAKER_STEREO;
+    fmt->dwChannelMask = params->flow == eCapture ? KSAUDIO_SPEAKER_MONO : KSAUDIO_SPEAKER_STEREO;
     fmt->SubFormat = subtype_float;
     params->result = S_OK;
     return STATUS_SUCCESS;
@@ -831,17 +1131,25 @@ static NTSTATUS ps5_get_current_padding( void *args )
     sigset_t saved;
 
     ps5_enter( &saved );
-    *params->padding = stream->mix.held;
+    *params->padding = min( stream->mix.held, stream->bufsize_frames );
     return leave_result( &saved, &params->result, S_OK );
 }
 
 static NTSTATUS ps5_get_next_packet_size( void *args )
 {
     struct get_next_packet_size_params *params = args;
+    struct ps5_stream *stream = handle_get_stream( params->stream );
+    sigset_t saved;
 
-    *params->frames = 0;
-    params->result = AUDCLNT_E_WRONG_ENDPOINT_TYPE;
-    return STATUS_SUCCESS;
+    if (stream->flow != eCapture)
+    {
+        *params->frames = 0;
+        params->result = AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+        return STATUS_SUCCESS;
+    }
+    ps5_enter( &saved );
+    *params->frames = stream->mix.held < stream->period_frames ? 0 : stream->period_frames;
+    return leave_result( &saved, &params->result, S_OK );
 }
 
 static NTSTATUS ps5_get_frequency( void *args )
@@ -869,7 +1177,8 @@ static NTSTATUS ps5_get_position( void *args )
         return STATUS_SUCCESS;
     }
     ps5_enter( &saved );
-    *position = stream->written_frames - stream->mix.held;
+    if (stream->flow == eCapture) *position = stream->written_frames + stream->mix.held;
+    else *position = stream->written_frames - stream->mix.held;
     if (*position < stream->last_pos_frames) *position = stream->last_pos_frames;
     stream->last_pos_frames = *position;
     if (stream->share == AUDCLNT_SHAREMODE_SHARED) *position *= stream->fmt->nBlockAlign;
@@ -942,7 +1251,7 @@ static NTSTATUS ps5_get_prop_value( void *args )
 {
     struct get_prop_value_params *params = args;
 
-    if (is_device( params->device, params->flow ) &&
+    if (params->flow == eRender && is_device( params->device, params->flow ) &&
         IsEqualPropertyKey( *params->prop, physical_speakers_key ))
     {
         params->value->vt = VT_UI4;

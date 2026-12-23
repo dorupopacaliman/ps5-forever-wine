@@ -913,6 +913,15 @@ __attribute__((visibility("default"))) void __wine_ps5_audio_close(void)
     if (title_runtime.exit && title_runtime.audio_close) title_runtime.audio_close();
 }
 
+__attribute__((visibility("default")))
+int __wine_ps5_microphone( int16_t *samples, unsigned int count, int wanted )
+{
+    if (title_runtime.exit && title_runtime.microphone)
+        return title_runtime.microphone( samples, count, wanted );
+    errno = ENOSYS;
+    return -1;
+}
+
 /* Unix graphics modules share ntdll's trusted native TLS context. Preserve
  * the key destructor; payload clients still use the original pthread API. */
 __attribute__((visibility("default"))) int __wine_ps5_key_create( pthread_key_t *key, void (*destructor)( void * ))

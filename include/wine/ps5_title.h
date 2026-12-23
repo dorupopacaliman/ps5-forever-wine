@@ -19,7 +19,7 @@ static inline const char *wine_ps5_gpu_name(void)
 #include <stdint.h>
 #include <string.h>
 
-#define WINE_PS5_TITLE_RUNTIME_VERSION 12
+#define WINE_PS5_TITLE_RUNTIME_VERSION 13
 
 /* Match Wine's generic SMBIOS fallback where the native host has no Linux
  * DMI data; never substitute a particular PC or console model. */
@@ -297,11 +297,16 @@ struct wine_ps5_title_runtime
      * Returns 0 when accepted, otherwise errno. Argument values are private. */
     int (*game_launch)( const struct wine_ps5_title_game_launch *launch );
     /* Parent-only title audio. A PsmKit child leaves these NULL and the
-     * Wine driver provides a clocked silent endpoint. output consumes one
+     * Wine driver sends its sound to the parent's. output consumes one
      * 48-kHz signed-16 stereo grain and is allowed to block for that grain. */
     int (*audio_open)( unsigned int rate, unsigned int grain );
     int (*audio_output)( const int16_t *frames );
     void (*audio_close)( void );
+    /* Parent only: the controller's microphone, 16-kHz signed-16 mono. Copies
+     * up to count new samples and returns how many, 0 when there are none yet,
+     * or -1 when it cannot be read. wanted opens it and !wanted closes it.
+     * Never blocks; one thread calls it. */
+    int (*microphone)( int16_t *samples, unsigned int count, int wanted );
     /* Parent GPU role only. Copies the native title's startup-time calibrated
      * HDR luminance; returns zero on success. */
     int (*get_hdr_luminance)( struct wine_ps5_hdr_luminance *luminance );
@@ -334,6 +339,7 @@ extern int __wine_ps5_audio_available(void);
 extern int __wine_ps5_audio_open( unsigned int rate, unsigned int grain );
 extern int __wine_ps5_audio_output( const int16_t *frames );
 extern void __wine_ps5_audio_close(void);
+extern int __wine_ps5_microphone( int16_t *samples, unsigned int count, int wanted );
 /* Publish a native blocking scope and return its previous state for restoration. */
 extern int ps5_title_profile_set_blocking( int blocking );
 extern int __wine_ps5_key_create( pthread_key_t *key, void (*destructor)( void * ));
