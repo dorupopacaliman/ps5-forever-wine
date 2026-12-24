@@ -455,7 +455,13 @@ static NTSTATUS ps5_create_stream( void *args )
         params->result = AUDCLNT_E_DEVICE_INVALIDATED;
         return STATUS_SUCCESS;
     }
-    if (FAILED(params->result = mixer_format( params->fmt, &format ))) return STATUS_SUCCESS;
+    if (FAILED(params->result = mixer_format( params->fmt, &format )))
+    {
+        MESSAGE( "wine: title audio stream refused flow=%u tag=%#x rate=%u channels=%u bits=%u\n",
+                 params->flow, params->fmt->wFormatTag, (unsigned int)params->fmt->nSamplesPerSec,
+                 params->fmt->nChannels, params->fmt->wBitsPerSample );
+        return STATUS_SUCCESS;
+    }
     map_bridge();
     if (!(stream = calloc( 1, sizeof(*stream) )))
     {
@@ -606,6 +612,10 @@ static void mixer_loop( struct ps5_stream *owner )
     INT64 correction = 0;
     sigset_t saved;
     int status, waiting;
+    /* What a child hands to the parent, for the log. */
+    UINT64 lost = 0;
+    int peak = 0;
+    BOOL reported = FALSE;
 
     ps5_enter( &saved );
     while (!ps5_shutdown && !owner->timer_quit)
@@ -681,7 +691,26 @@ static void mixer_loop( struct ps5_stream *owner )
             frames = 0;
             correction = 0;
         }
-        if (ps5_port > 0)
+        if (ps5_port <= 0)
+        {
+            /* The level only: never what was said. Quiet stretches stay out of
+             * the log, except for the first. */
+            for (i = 0; i < ARRAY_SIZE(grain); i++) peak = max( peak, grain[i] < 0 ? -grain[i] : grain[i] );
+            if (waiting < 0 || waiting >= PS5_BRIDGE_GRAINS) lost++;
+            if (!next_report) next_report = now + (UINT64)10 * 1000000000;
+            else if (now >= next_report)
+            {
+                if (peak || lost || !reported)
+                    MESSAGE( "wine: title audio child summary pid=%d grains=%llu peak=%d lost=%llu waiting=%d underruns=%llu\n",
+                             (int)getpid(), (unsigned long long)grains, peak, (unsigned long long)lost,
+                             waiting, (unsigned long long)underruns );
+                reported = TRUE;
+                peak = 0;
+                lost = 0;
+                next_report = now + (UINT64)10 * 1000000000;
+            }
+        }
+        else
         {
             if (!next_report) next_report = now + (UINT64)10 * 1000000000;
             else if (now >= next_report)
@@ -703,6 +732,7 @@ static NTSTATUS ps5_start( void *args )
 {
     struct start_params *params = args;
     struct ps5_stream *stream = handle_get_stream( params->stream );
+    BOOL child_plays;
     sigset_t saved;
 
     ps5_enter( &saved );
@@ -718,7 +748,13 @@ static NTSTATUS ps5_start( void *args )
     stream->playing = TRUE;
     stream->since_event = 0;
     pthread_cond_broadcast( &ps5_started );
-    return leave_result( &saved, &params->result, S_OK );
+    child_plays = stream->flow == eRender && ps5_port <= 0;
+    leave_result( &saved, &params->result, S_OK );
+    if (child_plays)
+        MESSAGE( "wine: title audio child play pid=%d rate=%u channels=%u bits=%u bridge=%u\n", (int)getpid(),
+                 (unsigned int)stream->fmt->nSamplesPerSec, stream->fmt->nChannels,
+                 stream->fmt->wBitsPerSample, !!ps5_bridge );
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS ps5_stop( void *args )
