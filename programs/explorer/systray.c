@@ -30,6 +30,7 @@
 
 #include "explorer_private.h"
 #include "resource.h"
+#include "tray_visibility.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(systray);
 
@@ -108,6 +109,7 @@ static struct list taskbar_buttons = LIST_INIT( taskbar_buttons );
 static HWND tray_window;
 
 static unsigned int nb_displayed;
+static struct tray_visibility tray_visibility; /* of the stand-alone tray window */
 
 static BOOL enable_taskbar; /* show full taskbar, with dedicated systray area */
 static BOOL show_systray; /* show a standalone systray window */
@@ -127,6 +129,7 @@ static POINT balloon_pos;
 
 #define BALLOON_CREATE_TIMER 1
 #define BALLOON_SHOW_TIMER   2
+#define TRAY_VISIBILITY_TIMER 3
 
 #define BALLOON_CREATE_TIMEOUT   2000
 #define BALLOON_SHOW_MIN_TIMEOUT 10000
@@ -159,6 +162,7 @@ static WNDCLASSEXW tray_icon_class =
 
 static void do_hide_systray(void);
 static void do_show_systray(void);
+static void reset_tray_visibility(void);
 
 /* Retrieves icon record by owner window and ID */
 static struct icon *get_icon(HWND owner, UINT id)
@@ -273,6 +277,11 @@ static BOOL show_balloon( struct icon *icon )
 {
     if (!show_systray) return FALSE;  /* systray has been hidden */
     if (icon->display == ICON_DISPLAY_HIDDEN) return FALSE;  /* not displayed */
+    if (!enable_taskbar && icon->display >= 0 && !tray_visibility.shown)
+    {
+        icon->info_text[0] = 0;  /* nothing to point at, and stale once there is */
+        return FALSE;
+    }
     if (!icon->info_text[0]) return FALSE;  /* no balloon */
     balloon_icon = icon;
     SetTimer( icon->window, BALLOON_CREATE_TIMER, BALLOON_CREATE_TIMEOUT, NULL );
@@ -623,7 +632,11 @@ static void systray_remove_icon( struct icon *icon )
         SetWindowPos( ptr->window, 0, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER );
     }
 
-    if (!--nb_displayed && !enable_taskbar) do_hide_systray();
+    if (!--nb_displayed && !enable_taskbar)
+    {
+        reset_tray_visibility();
+        do_hide_systray();
+    }
     TRACE( "removed %u now %d icons\n", icon->id, nb_displayed );
 
     icon->display = ICON_DISPLAY_HIDDEN;
@@ -1059,6 +1072,52 @@ static void do_hide_systray(void)
     ShowWindow( tray_window, SW_HIDE );
 }
 
+/* does this window let the user reach an application that has a tray icon? */
+static BOOL CALLBACK find_app_window( HWND hwnd, LPARAM lparam )
+{
+    BOOL *found = (BOOL *)lparam;
+    struct icon *icon;
+    DWORD pid, owner_pid;
+    RECT rect;
+
+    if (!IsWindowVisible( hwnd )) return TRUE;
+    if (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) return TRUE;
+    /* a minimized window is a title bar on the desktop; skip tiny helper windows */
+    if (!IsIconic( hwnd ) && (!GetWindowRect( hwnd, &rect ) ||
+                              rect.right - rect.left < 200 || rect.bottom - rect.top < 100)) return TRUE;
+    if (!GetWindowThreadProcessId( hwnd, &pid )) return TRUE;
+
+    LIST_FOR_EACH_ENTRY( icon, &icon_list, struct icon, entry )
+    {
+        if (icon->display < 0) continue;  /* hidden, or docked in the host */
+        if (!GetWindowThreadProcessId( icon->owner, &owner_pid ) || owner_pid != pid) continue;
+        *found = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void reset_tray_visibility(void)
+{
+    KillTimer( tray_window, TRAY_VISIBILITY_TIMER );
+    memset( &tray_visibility, 0, sizeof(tray_visibility) );
+}
+
+static void update_tray_visibility(void)
+{
+    BOOL found = FALSE, was_shown = tray_visibility.shown;
+
+    EnumWindows( find_app_window, (LPARAM)&found );
+    if (tray_visibility_update( &tray_visibility, nb_displayed, found ) == was_shown) return;
+    TRACE( "%s the tray window\n", was_shown ? "hiding" : "showing" );
+    if (was_shown)
+    {
+        hide_balloon( balloon_icon );
+        do_hide_systray();
+    }
+    else do_show_systray();
+}
+
 static void do_show_systray(void)
 {
     SIZE size;
@@ -1068,6 +1127,9 @@ static void do_show_systray(void)
 
     if (!enable_taskbar)
     {
+        /* icons the host docked are not counted in nb_displayed and never get here */
+        SetTimer( tray_window, TRAY_VISIBILITY_TIMER, TRAY_VISIBILITY_INTERVAL, NULL );
+        if (!tray_visibility.shown) return;
         size = get_window_size();
         SetWindowPos( tray_window, 0, 0, 0, size.cx, size.cy, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW );
         return;
@@ -1122,6 +1184,10 @@ static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
         break;
     }
 
+    case WM_TIMER:
+        if (wparam == TRAY_VISIBILITY_TIMER) update_tray_visibility();
+        break;
+
     case WM_MOVE:
         update_systray_balloon_position();
         break;
@@ -1130,7 +1196,9 @@ static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
         /* don't destroy the tray window, just hide it */
         ShowWindow( hwnd, SW_HIDE );
         hide_balloon( balloon_icon );
-        show_systray = FALSE;
+        if (enable_taskbar) show_systray = FALSE;
+        /* it comes back if it is still the only way to reach the application */
+        else memset( &tray_visibility, 0, sizeof(tray_visibility) );
         return 0;
 
     case WM_DRAWITEM:
