@@ -30,7 +30,7 @@
 
 #include "explorer_private.h"
 #include "resource.h"
-#include "tray_visibility.h"
+#include "battlenet_button.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(systray);
 
@@ -109,7 +109,6 @@ static struct list taskbar_buttons = LIST_INIT( taskbar_buttons );
 static HWND tray_window;
 
 static unsigned int nb_displayed;
-static struct tray_visibility tray_visibility; /* of the stand-alone tray window */
 
 static BOOL enable_taskbar; /* show full taskbar, with dedicated systray area */
 static BOOL show_systray; /* show a standalone systray window */
@@ -129,7 +128,6 @@ static POINT balloon_pos;
 
 #define BALLOON_CREATE_TIMER 1
 #define BALLOON_SHOW_TIMER   2
-#define TRAY_VISIBILITY_TIMER 3
 
 #define BALLOON_CREATE_TIMEOUT   2000
 #define BALLOON_SHOW_MIN_TIMEOUT 10000
@@ -162,7 +160,6 @@ static WNDCLASSEXW tray_icon_class =
 
 static void do_hide_systray(void);
 static void do_show_systray(void);
-static void reset_tray_visibility(void);
 
 /* Retrieves icon record by owner window and ID */
 static struct icon *get_icon(HWND owner, UINT id)
@@ -277,11 +274,6 @@ static BOOL show_balloon( struct icon *icon )
 {
     if (!show_systray) return FALSE;  /* systray has been hidden */
     if (icon->display == ICON_DISPLAY_HIDDEN) return FALSE;  /* not displayed */
-    if (!enable_taskbar && icon->display >= 0 && !tray_visibility.shown)
-    {
-        icon->info_text[0] = 0;  /* nothing to point at, and stale once there is */
-        return FALSE;
-    }
     if (!icon->info_text[0]) return FALSE;  /* no balloon */
     balloon_icon = icon;
     SetTimer( icon->window, BALLOON_CREATE_TIMER, BALLOON_CREATE_TIMEOUT, NULL );
@@ -632,11 +624,7 @@ static void systray_remove_icon( struct icon *icon )
         SetWindowPos( ptr->window, 0, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER );
     }
 
-    if (!--nb_displayed && !enable_taskbar)
-    {
-        reset_tray_visibility();
-        do_hide_systray();
-    }
+    if (!--nb_displayed && !enable_taskbar) do_hide_systray();
     TRACE( "removed %u now %d icons\n", icon->id, nb_displayed );
 
     icon->display = ICON_DISPLAY_HIDDEN;
@@ -1072,52 +1060,6 @@ static void do_hide_systray(void)
     ShowWindow( tray_window, SW_HIDE );
 }
 
-/* does this window let the user reach an application that has a tray icon? */
-static BOOL CALLBACK find_app_window( HWND hwnd, LPARAM lparam )
-{
-    BOOL *found = (BOOL *)lparam;
-    struct icon *icon;
-    DWORD pid, owner_pid;
-    RECT rect;
-
-    if (!IsWindowVisible( hwnd )) return TRUE;
-    if (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) return TRUE;
-    /* a minimized window is a title bar on the desktop; skip tiny helper windows */
-    if (!IsIconic( hwnd ) && (!GetWindowRect( hwnd, &rect ) ||
-                              rect.right - rect.left < 200 || rect.bottom - rect.top < 100)) return TRUE;
-    if (!GetWindowThreadProcessId( hwnd, &pid )) return TRUE;
-
-    LIST_FOR_EACH_ENTRY( icon, &icon_list, struct icon, entry )
-    {
-        if (icon->display < 0) continue;  /* hidden, or docked in the host */
-        if (!GetWindowThreadProcessId( icon->owner, &owner_pid ) || owner_pid != pid) continue;
-        *found = TRUE;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-static void reset_tray_visibility(void)
-{
-    KillTimer( tray_window, TRAY_VISIBILITY_TIMER );
-    memset( &tray_visibility, 0, sizeof(tray_visibility) );
-}
-
-static void update_tray_visibility(void)
-{
-    BOOL found = FALSE, was_shown = tray_visibility.shown;
-
-    EnumWindows( find_app_window, (LPARAM)&found );
-    if (tray_visibility_update( &tray_visibility, nb_displayed, found ) == was_shown) return;
-    TRACE( "%s the tray window\n", was_shown ? "hiding" : "showing" );
-    if (was_shown)
-    {
-        hide_balloon( balloon_icon );
-        do_hide_systray();
-    }
-    else do_show_systray();
-}
-
 static void do_show_systray(void)
 {
     SIZE size;
@@ -1127,9 +1069,6 @@ static void do_show_systray(void)
 
     if (!enable_taskbar)
     {
-        /* icons the host docked are not counted in nb_displayed and never get here */
-        SetTimer( tray_window, TRAY_VISIBILITY_TIMER, TRAY_VISIBILITY_INTERVAL, NULL );
-        if (!tray_visibility.shown) return;
         size = get_window_size();
         SetWindowPos( tray_window, 0, 0, 0, size.cx, size.cy, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW );
         return;
@@ -1184,10 +1123,6 @@ static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
         break;
     }
 
-    case WM_TIMER:
-        if (wparam == TRAY_VISIBILITY_TIMER) update_tray_visibility();
-        break;
-
     case WM_MOVE:
         update_systray_balloon_position();
         break;
@@ -1196,9 +1131,7 @@ static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
         /* don't destroy the tray window, just hide it */
         ShowWindow( hwnd, SW_HIDE );
         hide_balloon( balloon_icon );
-        if (enable_taskbar) show_systray = FALSE;
-        /* it comes back if it is still the only way to reach the application */
-        else memset( &tray_visibility, 0, sizeof(tray_visibility) );
+        show_systray = FALSE;
         return 0;
 
     case WM_DRAWITEM:
@@ -1252,6 +1185,213 @@ static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
     return 0;
 }
 
+/* The desktop has no taskbar and never shows the stand-alone tray window. This
+ * button is the way back to a Battle.net that is minimized or closed to its
+ * tray icon; it exists only while there is nothing else to use. */
+
+static HWND battlenet_button_window;
+static struct battlenet_button battlenet_button;
+
+static BOOL is_battlenet_window( HWND hwnd )
+{
+    static const WCHAR nameW[] = L"\\Battle.net.exe";
+    WCHAR path[MAX_PATH];
+    DWORD pid, len = ARRAY_SIZE(path);
+    HANDLE process;
+    BOOL ret;
+
+    if (!GetWindowThreadProcessId( hwnd, &pid )) return FALSE;
+    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid ))) return FALSE;
+    ret = QueryFullProcessImageNameW( process, 0, path, &len );
+    CloseHandle( process );
+    return ret && len >= ARRAY_SIZE(nameW) - 1 && !wcsicmp( path + len - (ARRAY_SIZE(nameW) - 1), nameW );
+}
+
+static struct icon *get_battlenet_icon(void)
+{
+    struct icon *icon;
+
+    LIST_FOR_EACH_ENTRY( icon, &icon_list, struct icon, entry )
+        if (icon->callback_message && is_battlenet_window( icon->owner )) return icon;
+    return NULL;
+}
+
+static void get_battlenet_button_rect( RECT *rect )
+{
+    GetWindowRect( battlenet_button_window, rect );
+    OffsetRect( rect, (GetSystemMetrics( SM_CXSCREEN ) - (rect->right - rect->left)) / 2 - rect->left,
+                (GetSystemMetrics( SM_CYSCREEN ) - (rect->bottom - rect->top)) / 2 - rect->top );
+}
+
+static BOOL CALLBACK view_window( HWND hwnd, LPARAM lparam )
+{
+    struct battlenet_button_view *view = (struct battlenet_button_view *)lparam;
+    RECT rect, button, overlap;
+    DWORD pid;
+
+    if (!IsWindowVisible( hwnd )) return TRUE;
+    if (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) return TRUE;
+    if (IsIconic( hwnd ))
+    {
+        if (!view->minimized) view->minimized = is_battlenet_window( hwnd );
+        return TRUE;
+    }
+    /* skip tiny and off-screen helper windows */
+    if (!GetWindowRect( hwnd, &rect ) || rect.right - rect.left < 200 || rect.bottom - rect.top < 100) return TRUE;
+    if (!MonitorFromWindow( hwnd, MONITOR_DEFAULTTONULL )) return TRUE;
+    if (!GetWindowThreadProcessId( hwnd, &pid ) || pid == GetCurrentProcessId()) return TRUE;
+
+    if (is_battlenet_window( hwnd ))
+    {
+        view->covered = TRUE;
+        if (rect.right - rect.left >= BATTLENET_BUTTON_MAIN_WIDTH) view->main = TRUE;
+    }
+    /* others: a normal window, or a borderless one where the button would be */
+    else
+    {
+        get_battlenet_button_rect( &button );
+        if ((GetWindowLongW( hwnd, GWL_STYLE ) & WS_CAPTION) == WS_CAPTION ||
+            IntersectRect( &overlap, &rect, &button ))
+            view->covered = TRUE;
+    }
+    return TRUE;
+}
+
+static void view_desktop( struct battlenet_button_view *view )
+{
+    struct icon *icon;
+    DWORD pid;
+
+    memset( view, 0, sizeof(*view) );
+    EnumWindows( view_window, (LPARAM)view );
+    if ((icon = get_battlenet_icon()) && GetWindowThreadProcessId( icon->owner, &pid )) view->icon = pid;
+}
+
+static void update_battlenet_button(void)
+{
+    struct battlenet_button_view view;
+    BOOL show;
+
+    view_desktop( &view );
+    show = battlenet_button_update( &battlenet_button, &view );
+    if (show == !!IsWindowVisible( battlenet_button_window )) return;
+    TRACE( "show %d covered %d minimized %d icon %04x\n", show, view.covered, view.minimized, view.icon );
+    if (show)
+    {
+        RECT rect;
+        get_battlenet_button_rect( &rect );
+        SetWindowPos( battlenet_button_window, HWND_BOTTOM, rect.left, rect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW );
+    }
+    else ShowWindow( battlenet_button_window, SW_HIDE );
+}
+
+static BOOL CALLBACK restore_battlenet_window( HWND hwnd, LPARAM lparam )
+{
+    if (!IsWindowVisible( hwnd ) || !IsIconic( hwnd ) || !is_battlenet_window( hwnd )) return TRUE;
+    if (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) return TRUE;
+    if (ShowWindowAsync( hwnd, SW_RESTORE ) && !*(HWND *)lparam) *(HWND *)lparam = hwnd;
+    return TRUE;
+}
+
+static void click_battlenet_button(void)
+{
+    /* a double click on the tray icon */
+    static const UINT messages[] = { WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP };
+    struct battlenet_button_view view;
+    struct icon *icon;
+    HWND hwnd = 0;
+    unsigned int i;
+    DWORD pid;
+
+    /* It comes back if Battle.net does not. */
+    ShowWindow( battlenet_button_window, SW_HIDE );
+    battlenet_button.idle = 0;
+    view_desktop( &view );
+    if (view.covered) return;
+
+    EnumWindows( restore_battlenet_window, (LPARAM)&hwnd );
+    TRACE( "minimized window %p\n", hwnd );
+    if (hwnd)
+    {
+        SetForegroundWindow( hwnd );
+        return;
+    }
+    if (!(icon = get_battlenet_icon())) return;
+    if (GetWindowThreadProcessId( icon->owner, &pid )) AllowSetForegroundWindow( pid );
+    for (i = 0; i < ARRAY_SIZE(messages); i++)
+    {
+        /* it deletes the icon when it fails */
+        if (!notify_owner( icon, messages[i], 0 )) return;
+        if (messages[i] == WM_LBUTTONUP && icon->version > 0 && !notify_owner( icon, NIN_SELECT, 0 )) return;
+    }
+}
+
+static void paint_battlenet_button( HWND hwnd )
+{
+    PAINTSTRUCT ps;
+    RECT rect;
+    HBRUSH brush;
+    HFONT font;
+    HGDIOBJ old;
+    HDC hdc = BeginPaint( hwnd, &ps );
+
+    GetClientRect( hwnd, &rect );
+    brush = CreateSolidBrush( RGB( 0x8a, 0x93, 0xa0 ) );
+    FillRect( hdc, &rect, brush );
+    DeleteObject( brush );
+    InflateRect( &rect, -2, -2 );
+    brush = CreateSolidBrush( RGB( 0x24, 0x2a, 0x33 ) );
+    FillRect( hdc, &rect, brush );
+    DeleteObject( brush );
+    font = CreateFontW( -26, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
+                        ANTIALIASED_QUALITY, 0, L"Tahoma" );
+    old = SelectObject( hdc, font );
+    SetBkMode( hdc, TRANSPARENT );
+    SetTextColor( hdc, RGB( 0xff, 0xff, 0xff ) );
+    DrawTextW( hdc, L"Open Battle.net", -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE );
+    SelectObject( hdc, old );
+    DeleteObject( font );
+    EndPaint( hwnd, &ps );
+}
+
+static LRESULT WINAPI battlenet_button_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    switch (msg)
+    {
+    case WM_TIMER:
+        update_battlenet_button();
+        return 0;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_LBUTTONUP:
+        click_battlenet_button();
+        return 0;
+    case WM_PAINT:
+        paint_battlenet_button( hwnd );
+        return 0;
+    case WM_CLOSE:
+        return 0;
+    }
+    return DefWindowProcW( hwnd, msg, wparam, lparam );
+}
+
+static void initialize_battlenet_button(void)
+{
+    WNDCLASSEXW class =
+    {
+        .cbSize = sizeof(class),
+        .lpfnWndProc = battlenet_button_wndproc,
+        .hCursor = LoadCursorW( 0, (const WCHAR *)IDC_HAND ),
+        .lpszClassName = L"__wine_battlenet_button",
+    };
+
+    if (!RegisterClassExW( &class )) return;
+    battlenet_button_window = CreateWindowExW( WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.lpszClassName,
+                                               L"Open Battle.net", WS_POPUP, 0, 0, 320, 72, 0, 0, 0, 0 );
+    if (!battlenet_button_window) ERR( "Could not create the Battle.net button\n" );
+    else SetTimer( battlenet_button_window, 1, BATTLENET_BUTTON_INTERVAL, NULL );
+}
+
 /* notification posted to the desktop window */
 void handle_parent_notify( HWND hwnd, WPARAM wp )
 {
@@ -1295,6 +1435,8 @@ void initialize_systray( BOOL arg_using_root, BOOL arg_enable_shell, BOOL arg_sh
     }
 
     no_tray_items = arg_no_tray_items;
+    /* never show the stand-alone tray window, only keep track of its icons */
+    if (!enable_taskbar) show_systray = FALSE;
 
     /* register the systray listener window class */
     if (!RegisterClassExW( &shell_traywnd_class ))
@@ -1337,5 +1479,9 @@ void initialize_systray( BOOL arg_using_root, BOOL arg_enable_shell, BOOL arg_sh
     add_taskbar_button( 0 );
 
     if (enable_taskbar) do_show_systray();
-    else do_hide_systray();
+    else
+    {
+        do_hide_systray();
+        initialize_battlenet_button();
+    }
 }

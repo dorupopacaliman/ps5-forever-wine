@@ -126,7 +126,8 @@ static void get_window_state( const struct ps5_win_data *data, struct ps5_deskto
     state->alpha = data->alpha;
     state->color_key = data->color_key;
     /* A minimized window stays visible: with no taskbar, win32u keeps it as
-     * a small title bar at the bottom of the screen (MinArrange). */
+     * a small title bar at the bottom of the screen (MinArrange). Battle.net's
+     * is off screen, see PS5_ShowWindow. */
     if (data->style & WS_VISIBLE) state->flags |= PS5_DESKTOP_VISIBLE;
     if (data->ex_style & WS_EX_TOPMOST) state->flags |= PS5_DESKTOP_TOPMOST;
     if (data->ex_style & WS_EX_LAYERED) state->flags |= PS5_DESKTOP_LAYERED;
@@ -692,6 +693,22 @@ void PS5_DestroyWindow( HWND hwnd )
     free( data );
 }
 
+static BOOL is_battlenet_process(void)
+{
+    static const char name[] = "\\battle.net.exe";
+    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+    UINT i, count = image->Length / sizeof(WCHAR), len = sizeof(name) - 1;
+
+    if (!image->Buffer || count < len) return FALSE;
+    for (i = 0; i < len; i++)
+    {
+        WCHAR c = image->Buffer[count - len + i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != name[i]) return FALSE;
+    }
+    return TRUE;
+}
+
 UINT PS5_ShowWindow( HWND hwnd, INT cmd, RECT *rect, UINT flags )
 {
     struct ps5_win_data *data;
@@ -706,7 +723,10 @@ UINT PS5_ShowWindow( HWND hwnd, INT cmd, RECT *rect, UINT flags )
     pthread_mutex_unlock( &win_data_mutex );
     /* No window manager: keep win32u's placement. ~0 would move a minimized
      * window to -32000,-32000 for a taskbar to show; win32u's own position is
-     * a title bar at the bottom left of the screen. */
+     * a title bar at the bottom left of the screen. Battle.net draws its own
+     * title bar, which is a black box there and does not react to clicks: let
+     * its window go, explorer shows a button that brings it back. */
+    if ((NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_MINIMIZE) && is_battlenet_process()) return ~0;
     return flags;
 }
 
