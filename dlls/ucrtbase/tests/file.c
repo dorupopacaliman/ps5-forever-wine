@@ -474,6 +474,64 @@ static void test_utf8_argument(void)
         ok(wcscmp(buf, nameW), "environment was converted\n");
 }
 
+static void test_sequential_read(void)
+{
+    static const int size = 300001;
+    unsigned char *data, buf[4095];
+    __int64 pos;
+    char *tempf;
+    size_t len;
+    FILE *file;
+    int i, c;
+
+    data = malloc(size);
+    ok(!!data, "malloc failed\n");
+    if (!data) return;
+    for (i = 0; i < size; i++) data[i] = i % 251;
+
+    tempf = _tempnam(".","wne");
+    file = fopen(tempf, "wb");
+    ok(!!file, "fopen failed with error: %d\n", errno);
+    if (!file) goto done;
+    len = fwrite(data, 1, size, file);
+    ok(len == size, "fwrite returned %Iu\n", len);
+    fclose(file);
+
+    file = fopen(tempf, "rb");
+    ok(!!file, "fopen failed with error: %d\n", errno);
+    if (!file) goto done;
+    for (i = 0; i < size; i += len)
+    {
+        len = fread(buf, 1, sizeof(buf), file);
+        ok(len == min(sizeof(buf), size - i), "%d: fread returned %Iu\n", i, len);
+        ok(!memcmp(buf, data + i, len), "%d: wrong data\n", i);
+        if (!len) break;
+        pos = _ftelli64(file);
+        ok(pos == i + len, "%d: position %I64d\n", i, pos);
+        /* fflush() doesn't touch input streams */
+        ok(!fflush(file), "%d: fflush failed\n", i);
+        if (i + len == size) break;
+        c = fgetc(file);
+        ok(c == data[i + len], "%d: fgetc returned %d\n", i, c);
+        ok(ungetc(c, file) == c, "%d: ungetc failed\n", i);
+    }
+    ok(fgetc(file) == EOF, "expected EOF\n");
+    ok(feof(file), "feof not set\n");
+
+    ok(!_fseeki64(file, 1000, SEEK_SET), "_fseeki64 failed\n");
+    ok(fgetc(file) == data[1000], "wrong data after seek\n");
+    ok(!_fseeki64(file, 200000, SEEK_CUR), "_fseeki64 failed\n");
+    ok(fgetc(file) == data[201001], "wrong data after relative seek\n");
+    pos = _ftelli64(file);
+    ok(pos == 201002, "position %I64d\n", pos);
+    fclose(file);
+
+done:
+    unlink(tempf);
+    free(tempf);
+    free(data);
+}
+
 START_TEST(file)
 {
     int arg_c;
@@ -488,6 +546,7 @@ START_TEST(file)
 
     test_std_stream_buffering();
     test_iobuf_layout();
+    test_sequential_read();
     test_std_stream_open();
     test_fopen();
     test_utf8(arg_v[0]);

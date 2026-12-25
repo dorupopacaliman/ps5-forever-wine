@@ -92,6 +92,16 @@ static char utf16_bom[2] = { 0xff, 0xfe };
 
 #define MSVCRT_INTERNAL_BUFSIZ 4096
 
+/* In the PS5 title most file descriptors are not cached, so that a read costs
+ * a server round trip. Sequential readers get larger buffer fills to need fewer
+ * of them. Older CRTs expose _bufsiz to the application. */
+#if defined(__WINE_PS5__) && _MSVCR_VER >= 140
+#define MSVCRT_READ_AHEAD
+#define MSVCRT_READ_AHEAD_BUFSIZ 65536
+#define MSVCRT__DEFBUF 0x10000  /* buffer from msvcrt_alloc_buffer */
+#define MSVCRT__BIGBUF 0x20000  /* that buffer has MSVCRT_READ_AHEAD_BUFSIZ bytes */
+#endif
+
 enum textmode
 {
     TEXTMODE_ANSI,
@@ -850,6 +860,10 @@ static int msvcrt_flush_buffer(FILE* file)
 
     file->_ptr=file->_base;
     file->_cnt=0;
+#ifdef MSVCRT_READ_AHEAD
+    if(file->_flag & MSVCRT__DEFBUF)
+        file->_bufsiz = MSVCRT_INTERNAL_BUFSIZ;
+#endif
     return ret;
 }
 
@@ -898,6 +912,9 @@ static BOOL msvcrt_alloc_buffer(FILE* file)
     if(file->_base) {
         file->_bufsiz = MSVCRT_INTERNAL_BUFSIZ;
         file->_flag |= _IOMYBUF;
+#ifdef MSVCRT_READ_AHEAD
+        file->_flag |= MSVCRT__DEFBUF;
+#endif
     } else {
         file->_base = (char*)(&file->_charbuf);
         file->_bufsiz = 2;
@@ -906,6 +923,39 @@ static BOOL msvcrt_alloc_buffer(FILE* file)
     file->_ptr = file->_base;
     file->_cnt = 0;
     return TRUE;
+}
+
+/* INTERNAL: Read the next part of the file into the empty buffer */
+static int msvcrt_fill_buffer(FILE *file)
+{
+#ifdef MSVCRT_READ_AHEAD
+    /* _ftelli64_nolock() needs _bufsiz to be the requested size of the last fill. */
+    if(file->_flag & MSVCRT__DEFBUF) {
+        int size = MSVCRT_INTERNAL_BUFSIZ;
+
+        /* The last fill was complete and all of it was used, without a seek. */
+        if(file->_ptr == file->_base + file->_bufsiz
+                && (file->_flag & (_IOREAD | _IOWRT | _IORW | _IOSTRG)) == _IOREAD
+                && !(get_ioinfo_nolock(file->_file)->wxflag & (WX_TEXT | WX_PIPE | WX_TTY)))
+            size = min(file->_bufsiz * 2, MSVCRT_READ_AHEAD_BUFSIZ);
+
+        if(size > MSVCRT_INTERNAL_BUFSIZ && !(file->_flag & MSVCRT__BIGBUF)) {
+            int saved_errno = *_errno();
+            char *buf = malloc(MSVCRT_READ_AHEAD_BUFSIZ);
+
+            if(buf) {
+                free(file->_base);
+                file->_base = file->_ptr = buf;
+                file->_flag |= MSVCRT__BIGBUF;
+            } else {
+                *_errno() = saved_errno;
+                size = MSVCRT_INTERNAL_BUFSIZ;
+            }
+        }
+        file->_bufsiz = size;
+    }
+#endif
+    return _read(file->_file, file->_base, file->_bufsiz);
 }
 
 /* INTERNAL: Allocate temporary buffer for stdout and stderr */
@@ -1226,6 +1276,12 @@ int CDECL _fflush_nolock(FILE* file)
         return 0;
     }
 
+#if _MSVCR_VER >= 140
+    /* older versions drop the unread data of an input stream */
+    if((file->_flag & (_IOREAD | _IOWRT | _IORW)) == _IOREAD)
+        res = 0;
+    else
+#endif
     res = msvcrt_flush_buffer(file);
     if(!res && (file->_flag & MSVCRT__IOCOMMIT))
         res = _commit(file->_file) ? EOF : 0;
@@ -3864,7 +3920,7 @@ int CDECL _filbuf(FILE* file)
 
         return c;
     } else {
-        file->_cnt = _read(file->_file, file->_base, file->_bufsiz);
+        file->_cnt = msvcrt_fill_buffer(file);
         if(file->_cnt<=0) {
             file->_flag |= (file->_cnt == 0) ? _IOEOF : _IOERR;
             file->_cnt = 0;
@@ -4478,7 +4534,7 @@ size_t CDECL _fread_nolock(void *ptr, size_t size, size_t nmemb, FILE* file)
   {
     int i;
     if (!file->_cnt && rcnt<file->_bufsiz && (file->_flag & (_IOMYBUF | MSVCRT__USERBUF))) {
-      i = _read(file->_file, file->_base, file->_bufsiz);
+      i = msvcrt_fill_buffer(file);
       file->_ptr = file->_base;
       if (i != -1) {
           file->_cnt = i;
@@ -5043,6 +5099,9 @@ int CDECL setvbuf(FILE* file, char *buf, int mode, size_t size)
     if(file->_flag & _IOMYBUF)
         free(file->_base);
     file->_flag &= ~(MSVCRT__NOBUF | _IOMYBUF | MSVCRT__USERBUF);
+#ifdef MSVCRT_READ_AHEAD
+    file->_flag &= ~(MSVCRT__DEFBUF | MSVCRT__BIGBUF);
+#endif
     file->_cnt = 0;
 
     if(mode == _IONBF) {
