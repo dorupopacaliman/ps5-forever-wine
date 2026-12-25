@@ -1196,6 +1196,7 @@ static void set_shell_window( HWND hwnd )
     SetShellWindow( hwnd );
 }
 
+#ifndef __WINE_PS5__
 static HANDLE start_tabtip_process(void)
 {
     static const WCHAR tabtip_started_event[] = L"TABTIP_STARTED_EVENT";
@@ -1227,6 +1228,7 @@ static HANDLE start_tabtip_process(void)
     CloseHandle(wait_handles[0]);
     return pi.hProcess;
 }
+#endif
 
 static void start_xalia_process(void)
 {
@@ -1631,8 +1633,12 @@ void manage_desktop( WCHAR *arg )
     /* run the desktop message loop */
     if (hwnd)
     {
+#ifndef __WINE_PS5__
         /* FIXME: hack, run tabtip.exe on startup. */
+        /* The PS5 title disables tabtip.exe: it only failed, and the desktop
+         * waited for that before it handled its first message. */
         tabtip = start_tabtip_process();
+#endif
 
         start_xalia_process();
 
