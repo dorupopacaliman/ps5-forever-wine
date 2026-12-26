@@ -83,7 +83,7 @@ extern size_t (*inprocess_read_memory)( const void *, void *, size_t );
 extern unsigned int (*inprocess_write_memory)( void *, const void *, size_t );
 extern int (*inprocess_signal_thread)( unsigned int, void *, int );
 extern int (*inprocess_signal_child_thread)( int, unsigned int, void *, int );
-extern int (*inprocess_terminate_child)( int );
+extern int (*inprocess_terminate_child)( unsigned int windows_pid );
 struct process;
 extern int inprocess_is_host_process( const struct process *process );
 extern void inprocess_exit( int status ) __attribute__((noreturn));

@@ -19,7 +19,7 @@ static inline const char *wine_ps5_gpu_name(void)
 #include <stdint.h>
 #include <string.h>
 
-#define WINE_PS5_TITLE_RUNTIME_VERSION 13
+#define WINE_PS5_TITLE_RUNTIME_VERSION 14
 
 /* Match Wine's generic SMBIOS fallback where the native host has no Linux
  * DMI data; never substitute a particular PC or console model. */
@@ -267,7 +267,7 @@ struct wine_ps5_title_runtime
     /* Parent role only (NULL in a child): the native supervisor. */
     int (*spawn_process)( const struct wine_ps5_title_spawn *spawn ); /* 0 or errno */
     int (*signal_child_thread)( int unix_pid, unsigned int thread_id, void *teb, int sig ); /* 0 or -1/errno */
-    int (*terminate_child)( int unix_pid ); /* 0 or -1/errno */
+    int (*terminate_child)( unsigned int windows_pid ); /* 0 or -1/errno; also before it connects */
     /* Child role only (-1 otherwise): connected socket of the parent's server. */
     int server_socket;
     /* B3 desktop (NULL when the title has no desktop, e.g. headless or G3):

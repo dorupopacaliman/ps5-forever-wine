@@ -738,6 +738,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     list_init( &process->classes );
     list_init( &process->views );
 
+    process->start_time = current_time;
     process->end_time = 0;
 
     if (sd && !default_set_sd( &process->obj, sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
@@ -1011,9 +1012,10 @@ restart:
         goto restart;
     }
 #ifdef __PROSPERO__
-    if (terminate_native && process->unix_pid != -1 && process->unix_pid != getpid() &&
-        inprocess_terminate_child)
-        inprocess_terminate_child( process->unix_pid );
+    /* A child that has not connected yet has no unix_pid here, and would wait
+     * forever for the reply to its first request. The supervisor knows it. */
+    if (terminate_native && process->unix_pid != getpid() && inprocess_terminate_child)
+        inprocess_terminate_child( process->id );
 #endif
     release_object( process );
 }
@@ -1555,9 +1557,8 @@ DECL_HANDLER(init_process_done)
 
 #ifdef __PROSPERO__
     inprocess_trace( "process initialized windows_pid=%u startup_ms=%u\n", process->id,
-                     (unsigned int)((current_time - current->creation_time) / (TICKS_PER_SEC / 1000)) );
+                     (unsigned int)((current_time - process->start_time) / (TICKS_PER_SEC / 1000)) );
 #endif
-    process->start_time = current_time;
 
     init_process_tracing( process );
     generate_startup_debug_events( process );

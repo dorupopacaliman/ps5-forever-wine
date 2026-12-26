@@ -272,7 +272,7 @@ size_t (*inprocess_read_memory)( const void *, void *, size_t );
 unsigned int (*inprocess_write_memory)( void *, const void *, size_t );
 int (*inprocess_signal_thread)( unsigned int, void *, int );
 int (*inprocess_signal_child_thread)( int, unsigned int, void *, int );
-int (*inprocess_terminate_child)( int );
+int (*inprocess_terminate_child)( unsigned int windows_pid );
 static pthread_t inprocess_thread;
 static struct wine_ps5_title_runtime title_runtime;
 static pthread_mutex_t inprocess_mutex = PTHREAD_MUTEX_INITIALIZER;
