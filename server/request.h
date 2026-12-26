@@ -87,6 +87,9 @@ extern int (*inprocess_terminate_child)( int );
 struct process;
 extern int inprocess_is_host_process( const struct process *process );
 extern void inprocess_exit( int status ) __attribute__((noreturn));
+extern int inprocess_init_thread(void);
+extern int inprocess_create_thread( pthread_t *thread, void *(*func)( void * ) );
+extern int inprocess_join_thread( pthread_t thread );
 extern void inprocess_trace( const char *format, ... ) __attribute__((format(printf,1,2)));
 
 /* Where the in-process server's handler time goes inside file requests: the
