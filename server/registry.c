@@ -29,6 +29,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifdef __PROSPERO__
+#include <pthread.h>
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -1872,14 +1875,18 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
  * token was lost on every close before (each start had to log in again). */
 #define TITLE_SAVE_PERIOD (30 * (timeout_t)TICKS_PER_SEC)
 
+static void start_save_writer(void);
+static void save_registry_in_background(void);
+
 static void periodic_save( void *arg )
 {
-    flush_registry();
+    save_registry_in_background();
     add_timeout_user( -TITLE_SAVE_PERIOD, periodic_save, NULL );
 }
 
 static void start_periodic_save(void)
 {
+    start_save_writer();
     add_timeout_user( -TITLE_SAVE_PERIOD, periodic_save, NULL );
 }
 #endif
@@ -2111,9 +2118,9 @@ static void save_all_subkeys( struct key *key, FILE *f )
     save_subkeys( key, key, f );
 }
 
-static data_size_t serialize_value( const struct key_value *value, char *buf )
+static size_t serialize_value( const struct key_value *value, char *buf )
 {
-    data_size_t size;
+    size_t size;
 
     size = sizeof(data_size_t) + value->namelen + sizeof(unsigned int) + sizeof(data_size_t) + value->len;
     if (!buf) return size;
@@ -2134,9 +2141,9 @@ static data_size_t serialize_value( const struct key_value *value, char *buf )
 }
 
 /* save a registry key with subkeys to a buffer */
-static data_size_t serialize_key( const struct key *key, char *buf )
+static size_t serialize_key( const struct key *key, char *buf )
 {
-    data_size_t size;
+    size_t size;
     int subkey_count, i;
 
     if (key->flags & KEY_VOLATILE) return 0;
@@ -2179,11 +2186,11 @@ static data_size_t serialize_key( const struct key *key, char *buf )
 }
 
 /* save registry branch to buffer */
-static data_size_t save_registry( const struct key *key, char *buf )
+static size_t save_registry( const struct key *key, char *buf )
 {
     int *parent_count = NULL;
     const struct key *parent;
-    data_size_t size;
+    size_t size;
 
     size = sizeof(int) + sizeof(int);
     if (buf)
@@ -2211,23 +2218,138 @@ static data_size_t save_registry( const struct key *key, char *buf )
     return size;
 }
 
-/* save a registry branch to a file */
-static int save_branch( struct key *key, const char *filename )
+#ifdef __PROSPERO__
+static unsigned int save_elapsed_us( timeout_t start )
+{
+    return (monotonic_counter() - start) / 10;
+}
+
+/* A path in a snapshot: the keys above, on the stack of save_snapshot_key(). */
+struct snapshot_path
+{
+    const struct snapshot_path *parent;
+    const WCHAR                *name;
+    data_size_t                 len;
+};
+
+static const char *snapshot_read( const char *data, void *value, size_t size )
+{
+    memcpy( value, data, size );
+    return data + size;
+}
+
+static const char *snapshot_string( const char *data, const WCHAR **str, data_size_t *len )
+{
+    data = snapshot_read( data, len, sizeof(*len) );
+    *str = (const WCHAR *)data;
+    return data + *len;
+}
+
+static void dump_snapshot_path( const struct snapshot_path *path, FILE *f )
+{
+    if (path->parent)
+    {
+        dump_snapshot_path( path->parent, f );
+        fprintf( f, "\\\\" );
+    }
+    dump_strW( path->name, path->len, f, "[]" );
+}
+
+/* save_subkeys() for a key written by serialize_key() */
+static const char *save_snapshot_key( const char *data, const struct snapshot_path *parent, int is_base, FILE *f )
+{
+    struct snapshot_path path;
+    struct key_value value;
+    const WCHAR *class, *name;
+    data_size_t classlen, namelen;
+    int i, value_count, subkey_count;
+    unsigned int symlink;
+    timeout_t modif;
+
+    path.parent = parent;
+    data = snapshot_string( data, &path.name, &path.len );
+    data = snapshot_string( data, &class, &classlen );
+    data = snapshot_read( data, &value_count, sizeof(value_count) );
+    data = snapshot_read( data, &subkey_count, sizeof(subkey_count) );
+    data = snapshot_read( data, &symlink, sizeof(symlink) );
+    data = snapshot_read( data, &modif, sizeof(modif) );
+
+    if (value_count || !subkey_count || classlen || symlink)
+    {
+        fprintf( f, "\n[" );
+        if (!is_base) dump_snapshot_path( &path, f );
+        fprintf( f, "] %u\n", (unsigned int)((modif - ticks_1601_to_1970) / TICKS_PER_SEC) );
+        fprintf( f, "#time=%x%08x\n", (unsigned int)(modif >> 32), (unsigned int)modif );
+        if (classlen)
+        {
+            fprintf( f, "#class=\"" );
+            dump_strW( class, classlen, f, "\"\"" );
+            fprintf( f, "\"\n" );
+        }
+        if (symlink) fputs( "#link\n", f );
+    }
+    for (i = 0; i < value_count; i++)
+    {
+        data = snapshot_string( data, &name, &namelen );
+        value.name = (WCHAR *)name;
+        value.namelen = namelen;
+        data = snapshot_read( data, &value.type, sizeof(value.type) );
+        data = snapshot_read( data, &value.len, sizeof(value.len) );
+        value.data = (void *)data;
+        data += value.len;
+        dump_value( &value, f );
+    }
+    for (i = 0; i < subkey_count; i++)
+        data = save_snapshot_key( data, is_base ? NULL : &path, 0, f );
+    return data;
+}
+
+static const char *dump_snapshot_parents( const char *data, int count, FILE *f )
+{
+    const WCHAR *name;
+    data_size_t len;
+
+    data = snapshot_string( data, &name, &len );
+    if (count > 1)
+    {
+        data = dump_snapshot_parents( data, count - 1, f );
+        fprintf( f, "\\\\" );
+    }
+    dump_strW( name, len, f, "[]" );
+    return data;
+}
+
+/* save_all_subkeys() for a snapshot from save_registry(); no live key is used */
+static void save_snapshot( const char *data, FILE *f )
+{
+    int prefix, parent_count;
+
+    data = snapshot_read( data, &prefix, sizeof(prefix) );
+    data = snapshot_read( data, &parent_count, sizeof(parent_count) );
+    fprintf( f, "WINE REGISTRY Version 2\n" );
+    fprintf( f, ";; All keys relative to " );
+    data = dump_snapshot_parents( data, parent_count, f );
+    fprintf( f, "\n" );
+    if (prefix == PREFIX_32BIT) fprintf( f, "\n#arch=win32\n" );
+    else if (prefix == PREFIX_64BIT) fprintf( f, "\n#arch=win64\n" );
+    save_snapshot_key( data, NULL, 1, f );
+}
+#endif
+
+/* write a registry branch to a file, from the keys or from a snapshot */
+static int write_branch( const char *filename, struct key *key, const char *snapshot )
 {
     struct stat st;
 #ifdef __PROSPERO__
     char tmp[PATH_MAX];
+    timeout_t start = monotonic_counter();
+    unsigned int format_us = 0, sync_us = 0;
 #else
     char tmp[32];
 #endif
     int fd, count = 0, ret = 0, error = 0;
     FILE *f;
 
-    if (!(key->flags & KEY_DIRTY))
-    {
-        if (debug_level > 1) dump_operation( key, NULL, "Not saving clean" );
-        return 1;
-    }
     tmp[0] = 0;
 
     /* test the file type */
@@ -2275,12 +2397,10 @@ static int save_branch( struct key *key, const char *filename )
         goto done;
     }
 
-    if (debug_level > 1)
-    {
-        fprintf( stderr, "%s: ", filename );
-        dump_operation( key, NULL, "saving" );
-    }
-
+#ifdef __PROSPERO__
+    if (snapshot) save_snapshot( snapshot, f );
+    else
+#endif
     save_all_subkeys( key, f );
 #ifdef __PROSPERO__
     /* The console's kernel trapped at session teardown after a save, and all
@@ -2288,9 +2408,11 @@ static int save_branch( struct key *key, const char *filename )
      * data did not. Flush the data first, so a crash leaves the old file or
      * the new one. */
     if (ferror( f )) error = errno ? errno : EIO;
+    format_us = save_elapsed_us( start );
     if (!error && fflush( f )) error = errno ? errno : EIO;
     if (!error && fsync( fileno( f ) )) error = errno ? errno : EIO;
     if (fclose( f ) && !error) error = errno ? errno : EIO;
+    sync_us = save_elapsed_us( start ) - format_us;
     ret = !error;
 #else
     if (ferror( f )) error = errno ? errno : EIO;
@@ -2311,10 +2433,200 @@ static int save_branch( struct key *key, const char *filename )
 
 done:
     if (!ret && !error) error = errno ? errno : EIO;
-    if (ret) make_clean( key, key->timestamp_counter );
-    else errno = error;
+#ifdef __PROSPERO__
+    inprocess_trace( "registry write file=%s from=%s format_us=%u sync_us=%u rename_us=%u error=%d\n",
+                     filename, snapshot ? "copy" : "keys", format_us, sync_us,
+                     save_elapsed_us( start ) - format_us - sync_us, error );
+#endif
+    if (!ret) errno = error;
     return ret;
 }
+
+/* save a registry branch to a file */
+static int save_branch( struct key *key, const char *filename )
+{
+    if (!(key->flags & KEY_DIRTY))
+    {
+        if (debug_level > 1) dump_operation( key, NULL, "Not saving clean" );
+        return 1;
+    }
+    if (debug_level > 1)
+    {
+        fprintf( stderr, "%s: ", filename );
+        dump_operation( key, NULL, "saving" );
+    }
+    if (!write_branch( filename, key, NULL )) return 0;
+    /* Not the key's own counter: that is from when it became dirty, and later
+     * changes below it would stay dirty under a clean parent, where make_dirty
+     * stops, so they would not be saved again. */
+    make_clean( key, change_timestamp_counter );
+    return 1;
+}
+
+#ifdef __PROSPERO__
+/* The periodic save holds up every thread of the title for as long as the
+ * server is busy, about 0.2 s for formatting, writing and syncing system.reg.
+ * So the server only copies what changed, and one thread writes the copy.
+ *
+ * The copied branches are clean from then on; a failed write makes them dirty
+ * again. The writer never takes the request lock and never touches a key, so
+ * the server can wait for it. It has at most one batch; the server does not
+ * save anything itself while there is one, so a file never gets older. */
+static struct
+{
+    pthread_mutex_t mutex;
+    pthread_cond_t  cond;
+    pthread_t       thread;
+    int             running;                         /* server thread only */
+    int             ready;                           /* 1 started, -1 cannot run */
+    int             stop;
+    unsigned int    pending;                         /* branches to write */
+    unsigned int    failed;                          /* branches to mark dirty again */
+    unsigned int    sequence;
+    char           *data[MAX_SAVE_BRANCH_INFO];      /* reused, the writer's while pending */
+    size_t          capacity[MAX_SAVE_BRANCH_INFO];
+} save_writer = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+
+static void *save_writer_main( void *arg )
+{
+    unsigned int i, pending, failed;
+    int ready = inprocess_init_thread() ? 1 : -1;
+
+    pthread_mutex_lock( &save_writer.mutex );
+    save_writer.ready = ready;
+    pthread_cond_broadcast( &save_writer.cond );
+    while (ready > 0)
+    {
+        while (!save_writer.pending && !save_writer.stop)
+            pthread_cond_wait( &save_writer.cond, &save_writer.mutex );
+        if (!(pending = save_writer.pending)) break;
+        pthread_mutex_unlock( &save_writer.mutex );
+        for (i = failed = 0; i < MAX_SAVE_BRANCH_INFO; i++)
+        {
+            if (!(pending & (1u << i))) continue;
+            if (!write_branch( save_branch_info[i].filename, NULL, save_writer.data[i] )) failed |= 1u << i;
+        }
+        pthread_mutex_lock( &save_writer.mutex );
+        save_writer.failed |= failed;
+        save_writer.pending = 0;
+        pthread_cond_broadcast( &save_writer.cond );
+    }
+    pthread_mutex_unlock( &save_writer.mutex );
+    return NULL;
+}
+
+static void start_save_writer(void)
+{
+    int error;
+
+    if ((error = inprocess_create_thread( &save_writer.thread, save_writer_main )))
+    {
+        inprocess_trace( "no registry save thread: %s\n", strerror( error ) );
+        return;
+    }
+    /* its heap must be set up before there are clients */
+    pthread_mutex_lock( &save_writer.mutex );
+    while (!save_writer.ready) pthread_cond_wait( &save_writer.cond, &save_writer.mutex );
+    save_writer.running = save_writer.ready > 0;
+    save_writer.ready = 0;
+    pthread_mutex_unlock( &save_writer.mutex );
+    if (save_writer.running) return;
+    inprocess_trace( "no registry save thread: cannot set up its heap\n" );
+    inprocess_join_thread( save_writer.thread );
+}
+
+/* Take the result of the last batch. Returns 0 if it is still being written. */
+static int finish_save_batch( int wait )
+{
+    unsigned int i, failed = 0, pending;
+
+    if (!save_writer.running) return 1;
+    pthread_mutex_lock( &save_writer.mutex );
+    while (wait && save_writer.pending) pthread_cond_wait( &save_writer.cond, &save_writer.mutex );
+    if (!(pending = save_writer.pending))
+    {
+        failed = save_writer.failed;
+        save_writer.failed = 0;
+    }
+    pthread_mutex_unlock( &save_writer.mutex );
+    for (i = 0; i < save_branch_count; i++)
+        if (failed & (1u << i)) make_dirty( save_branch_info[i].key );
+    return !pending;
+}
+
+/* Save everything and end the writer; the server is stopping. */
+int stop_registry_save(void)
+{
+    int error, ret = flush_registry();
+
+    if (!save_writer.running) return ret;
+    pthread_mutex_lock( &save_writer.mutex );
+    save_writer.stop = 1;
+    pthread_cond_broadcast( &save_writer.cond );
+    pthread_mutex_unlock( &save_writer.mutex );
+    if ((error = inprocess_join_thread( save_writer.thread )))
+        inprocess_trace( "cannot join the registry save thread: %s\n", strerror( error ) );
+    else save_writer.running = save_writer.stop = 0;
+    return ret;
+}
+
+static void save_registry_in_background(void)
+{
+    timeout_t start = monotonic_counter();
+    unsigned int dirty = 0, pending = 0;
+    size_t total = 0;
+    int i;
+
+    for (i = 0; i < save_branch_count; i++)
+        if (save_branch_info[i].key->flags & KEY_DIRTY) dirty |= 1u << i;
+    inprocess_trace( "registry save timer at_us=%llu dirty=%#x\n", (unsigned long long)start / 10, dirty );
+
+    if (!save_writer.running)
+    {
+        flush_registry();
+        return;
+    }
+    if (!finish_save_batch( 0 ))
+    {
+        inprocess_trace( "registry save skipped reason=busy\n" );
+        return;
+    }
+    for (i = 0; i < save_branch_count; i++)
+    {
+        struct key *key = save_branch_info[i].key;
+        size_t size;
+
+        if (!(key->flags & KEY_DIRTY)) continue;
+        size = save_registry( key, NULL );
+        if (size > save_writer.capacity[i])
+        {
+            free( save_writer.data[i] );
+            save_writer.capacity[i] = size + size / 4;
+            if (!(save_writer.data[i] = malloc( save_writer.capacity[i] )))
+            {
+                save_writer.capacity[i] = 0;
+                inprocess_trace( "no memory for a copy of registry branch %d size=%zu\n", i, size );
+                save_branch( key, save_branch_info[i].filename );
+                continue;
+            }
+        }
+        save_registry( key, save_writer.data[i] );
+        make_clean( key, change_timestamp_counter );
+        pending |= 1u << i;
+        total += size;
+    }
+    if (pending)
+    {
+        pthread_mutex_lock( &save_writer.mutex );
+        save_writer.sequence++;
+        save_writer.pending = pending;
+        pthread_cond_broadcast( &save_writer.cond );
+        pthread_mutex_unlock( &save_writer.mutex );
+    }
+    inprocess_trace( "registry save seq=%u branches=%#x bytes=%zu server_us=%u\n",
+                     save_writer.sequence, pending, total, save_elapsed_us( start ));
+}
+#endif
 
 /* save the modified registry branches to disk */
 int flush_registry(void)
@@ -2324,6 +2636,9 @@ int flush_registry(void)
 #ifdef __PROSPERO__
     if (inprocess_server)
     {
+        timeout_t start = monotonic_counter();
+
+        finish_save_batch( 1 );
         /* absolute names; no chdir in a process shared with Wine's threads */
         for (i = 0; i < save_branch_count; i++)
             if (!save_branch( save_branch_info[i].key, save_branch_info[i].filename ))
@@ -2332,6 +2647,7 @@ int flush_registry(void)
                 inprocess_trace( "could not save registry branch to %s: %s\n",
                                  save_branch_info[i].filename, strerror( errno ) );
             }
+        inprocess_trace( "registry flush server_us=%u error=%d\n", save_elapsed_us( start ), error );
         if (error) errno = error;
         return !error;
     }

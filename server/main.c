@@ -698,7 +698,7 @@ static void inprocess_cleanup( void *arg )
     }
     /* Save before the server's objects go away; a title killed by the system
      * never gets here, the periodic save in registry.c covers that. */
-    registry_saved = flush_registry();
+    registry_saved = stop_registry_save();
     close( config_dir_fd );
     close( server_dir_fd );
     config_dir_fd = server_dir_fd = -1;
@@ -708,18 +708,13 @@ static void inprocess_cleanup( void *arg )
     if (inprocess_direct_enabled) pthread_mutex_unlock( &inprocess_request_mutex );
 }
 
-static void *inprocess_main( void *arg )
+/* This is not a Wine client thread and has no TEB. Leave ntdll's handlers
+ * intact, and route asynchronous signals only to the client threads.
+ * SIGSEGV/BUS/ILL/FPE/TRAP remain synchronous fatal faults if we have a bug. */
+static void block_client_signals(void)
 {
-    struct process *process;
-    struct ps5_heap_stats heap;
     sigset_t blocked;
-    char line[192];
-    void *warmup;
-    int client, control;
 
-    /* This is not a Wine client thread and has no TEB. Leave ntdll's handlers
-     * intact, and route asynchronous signals only to the client threads.
-     * SIGSEGV/BUS/ILL/FPE/TRAP remain synchronous fatal faults if we have a bug. */
     sigfillset( &blocked );
     sigdelset( &blocked, SIGSEGV );
     sigdelset( &blocked, SIGBUS );
@@ -727,16 +722,60 @@ static void *inprocess_main( void *arg )
     sigdelset( &blocked, SIGFPE );
     sigdelset( &blocked, SIGTRAP );
     pthread_sigmask( SIG_BLOCK, &blocked, NULL );
+}
+
+/* The first allocation of a thread sets up its heap. Do that before there are
+ * clients, which can be suspended with a heap lock. */
+static int touch_thread_heap(void)
+{
+    void *warmup = ps5_heap_malloc( 1 );
+
+    if (!warmup) return 0;
+    ps5_heap_free( warmup );
+    return 1;
+}
+
+/* Threads that help the server thread. They are not clients either. */
+int inprocess_init_thread(void)
+{
+    block_client_signals();
+    return touch_thread_heap();
+}
+
+int inprocess_create_thread( pthread_t *thread, void *(*func)( void * ) )
+{
+    pthread_attr_t attr;
+    int ret;
+
+    if ((ret = pthread_attr_init( &attr ))) return ret;
+    if (!(ret = pthread_attr_setstacksize( &attr, PS5_THREAD_STACK_BYTES )))
+        ret = title_runtime.create_thread( thread, &attr, func, NULL );
+    pthread_attr_destroy( &attr );
+    return ret;
+}
+
+int inprocess_join_thread( pthread_t thread )
+{
+    return title_runtime.join_thread( thread, NULL );
+}
+
+static void *inprocess_main( void *arg )
+{
+    struct process *process;
+    struct ps5_heap_stats heap;
+    char line[192];
+    int client, control;
+
+    block_client_signals();
     pthread_cleanup_push( inprocess_cleanup, NULL );
     if (inprocess_direct_enabled) pthread_mutex_lock( &inprocess_request_mutex );
     allocation_phase = "server-thread";
     sceKernelDebugOutText( 0, "wine: title server thread heap pre-touch begin size=1\n" );
-    if (!(warmup = ps5_heap_malloc( 1 )))
+    if (!touch_thread_heap())
     {
         log_allocation_failure( "pre-touch", 1, 1 );
         fatal_error( "cannot initialize title server thread heap\n" );
     }
-    ps5_heap_free( warmup );
     sceKernelDebugOutText( 0, "wine: title server thread heap pre-touch passed\n" );
     if ((config_dir_fd = open( inprocess_config_dir, O_RDONLY | O_DIRECTORY )) == -1 ||
         (server_dir_fd = open( server_dir, O_RDONLY | O_DIRECTORY )) == -1)
