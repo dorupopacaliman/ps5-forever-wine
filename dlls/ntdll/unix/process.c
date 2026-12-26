@@ -976,9 +976,9 @@ static NTSTATUS create_user_process( HANDLE *process_handle_ptr, HANDLE *thread_
     if (!process_attr) process_attr = &empty_attr;
 
 #ifdef __PROSPERO__
-    /* kernelbase always sets the thread flag; the process flag is the caller's */
-    if (!parent && !debug && !token && !jobs_attr && !(process_flags & PROCESS_CREATE_FLAGS_SUSPENDED) &&
-        ps5_game_starts_agent( &path ))
+    /* WoW starts it suspended; a resume before the first thread has connected
+     * is counted by the server */
+    if (!parent && !debug && !token && !jobs_attr && ps5_game_starts_agent( &path ))
     {
         early_return = TRUE;
         clock_gettime( CLOCK_MONOTONIC, &started );
