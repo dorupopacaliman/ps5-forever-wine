@@ -413,7 +413,7 @@ static BOOL is_unix_console_handle( HANDLE handle )
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
                                int unixdir, char *winedebug, const struct pe_image_info *pe_info
 #ifdef __PROSPERO__
-                               , unsigned int windows_pid, const char *unix_cwd
+                               , unsigned int windows_pid, const char *unix_cwd, BOOL background
 #endif
                              )
 {
@@ -429,6 +429,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
     {
         const struct wine_ps5_title_runtime *runtime = ps5_title_get_runtime();
         struct wine_ps5_title_spawn spawn;
+        sigset_t previous;
         int ret;
 
         if (!runtime->spawn_process) return STATUS_NOT_SUPPORTED;
@@ -439,9 +440,19 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
         spawn.server_socket = socketfd;
         spawn.argv = argv;
         spawn.unix_cwd = unix_cwd;
+        spawn.background = background;
         /* P1c-1 does not forward native stdio. The child imports its own
          * title stdout channel; Windows startup data still travels via server. */
-        ret = runtime->spawn_process( &spawn );
+        if (runtime->server_socket >= 0) ret = runtime->spawn_process( &spawn );
+        else
+        {
+            /* The server may need the supervisor's lock to suspend or end this
+             * thread, so take neither signal while holding it. A background
+             * start inherits the mask. */
+            pthread_sigmask( SIG_BLOCK, &ps5_title_block_set, &previous );
+            ret = runtime->spawn_process( &spawn );
+            pthread_sigmask( SIG_SETMASK, &previous, NULL );
+        }
         free( argv );
         switch (ret)
         {
@@ -1280,26 +1291,28 @@ static NTSTATUS create_user_process( HANDLE *process_handle_ptr, HANDLE *thread_
 #endif
     if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info
 #ifdef __PROSPERO__
-                                 , HandleToULong(id.UniqueProcess), unix_cwd
+                                 , HandleToULong(id.UniqueProcess), unix_cwd, early_return
 #endif
                                ))) goto done;
-
-    close( socketfd[0] );
-    socketfd[0] = -1;
 
 #ifdef __PROSPERO__
     if (early_return)
     {
         /* As on Windows, return before the new process has initialized. If it
-         * fails from here on, its handle reports that, not our status. */
+         * fails from here on, its handle reports that, not our status. The
+         * supervisor owns the socket now. */
         char line[128];
 
         snprintf( line, sizeof(line), "wine: title agent start windows_pid=%u caller_tid=%04x prepare_ms=%u admission_ms=%u\n",
                   HandleToULong(id.UniqueProcess), (unsigned int)GetCurrentThreadId(), prepare_ms, ps5_elapsed_ms( &started ) - prepare_ms );
         sceKernelDebugOutText( 0, line );
+        socketfd[0] = -1;
         goto created;
     }
 #endif
+
+    close( socketfd[0] );
+    socketfd[0] = -1;
 
     /* wait for the new process info to be ready */
 

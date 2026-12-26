@@ -19,7 +19,7 @@ static inline const char *wine_ps5_gpu_name(void)
 #include <stdint.h>
 #include <string.h>
 
-#define WINE_PS5_TITLE_RUNTIME_VERSION 14
+#define WINE_PS5_TITLE_RUNTIME_VERSION 15
 
 /* Match Wine's generic SMBIOS fallback where the native host has no Linux
  * DMI data; never substitute a particular PC or console model. */
@@ -237,6 +237,8 @@ struct wine_ps5_title_spawn
     int server_socket;          /* callee sends a copy; caller closes its own */
     char **argv;                /* "wine", then the split Windows command line, NULL */
     const char *unix_cwd;       /* may be NULL */
+    int background;             /* return before the child exists; on success the callee
+                                 * owns server_socket, and closes it if the start fails */
 };
 struct wine_ps5_title_game_launch
 {
