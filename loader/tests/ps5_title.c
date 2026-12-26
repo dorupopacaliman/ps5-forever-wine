@@ -1250,6 +1250,31 @@ static void test_refused_program_rule(void)
     puts( "ps5 refused program: basename-only profile list and path/case-insensitive match PASS" );
 }
 
+static int match_agent_image( const char *image )
+{
+    uint16_t wide[128];
+    size_t length = strlen( image ), i;
+
+    assert( length < sizeof(wide) / sizeof(wide[0]) );
+    for (i = 0; i < length; i++) wide[i] = (unsigned char)image[i];
+    return wine_ps5_title_agent_image( wide, length );
+}
+
+static void test_agent_image_rule(void)
+{
+    assert( match_agent_image( "\\??\\C:\\ProgramData\\Battle.net\\Agent\\Agent.exe" ));
+    assert( match_agent_image( "c:/programdata/battle.net/agent/AGENT.EXE" ));
+    assert( !match_agent_image( "C:\\ProgramData\\Battle.net\\Agent\\Agent.9922\\Agent.exe" ));
+    assert( !match_agent_image( "C:\\ProgramData\\Battle.net\\Agent\\AgentHelper.exe" ));
+    assert( !match_agent_image( "D:\\ProgramData\\Battle.net\\Agent\\Agent.exe" ));
+    assert( !match_agent_image( "C:\\ProgramData\\Battle.net\\Agent\\Agent.exe.old" ));
+    assert( !match_agent_image( "Agent.exe" ));
+    assert( !match_agent_image( "\\??\\" ));
+    assert( !match_agent_image( "" ));
+    assert( !wine_ps5_title_agent_image( NULL, 0 ));
+    puts( "ps5 agent image: exact path, NT prefix, separator and case rule PASS" );
+}
+
 static void test_write_routing(void)
 {
     static const uint64_t run120_stalls[] =
@@ -2570,6 +2595,7 @@ int main(void)
     test_hdr_luminance_edid();
     test_game_image_rule();
     test_refused_program_rule();
+    test_agent_image_rule();
     test_write_routing();
     test_sticky_write_routing();
     test_write_coalescing();

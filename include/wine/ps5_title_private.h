@@ -762,6 +762,31 @@ static inline int wine_ps5_title_direct_cache_image( const uint16_t *image, size
     return wine_ps5_title_refused_program( image, length, "Agent.exe", NULL ) != NULL;
 }
 
+/* The Battle.net Agent that WoW starts: this exact path, with or without the
+ * NT prefix. Agent.exe in a version folder (Agent.<build>) does not match. */
+static inline int wine_ps5_title_agent_image( const uint16_t *image, size_t length )
+{
+    static const char path[] = "c:\\programdata\\battle.net\\agent\\agent.exe";
+    size_t i;
+
+    if (!image) return 0;
+    if (length >= 4 && image[0] == '\\' && image[1] == '?' && image[2] == '?' && image[3] == '\\')
+    {
+        image += 4;
+        length -= 4;
+    }
+    if (length != sizeof(path) - 1) return 0;
+    for (i = 0; i < length; i++)
+    {
+        unsigned int c = image[i];
+
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c == '/') c = '\\';
+        if (c != (unsigned char)path[i]) return 0;
+    }
+    return 1;
+}
+
 /* Battle.net's real WoW game images are drive-qualified Wow*.exe files with
  * a sibling <name>_loader.dll. The caller supplies the translated Unix image
  * and performs the filesystem check, keeping this predicate host-testable. */

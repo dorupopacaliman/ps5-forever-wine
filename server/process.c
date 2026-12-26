@@ -1553,6 +1553,10 @@ DECL_HANDLER(init_process_done)
     current->teb = req->teb;
     process->peb = req->peb;
 
+#ifdef __PROSPERO__
+    inprocess_trace( "process initialized windows_pid=%u startup_ms=%u\n", process->id,
+                     (unsigned int)((current_time - current->creation_time) / (TICKS_PER_SEC / 1000)) );
+#endif
     process->start_time = current_time;
 
     init_process_tracing( process );

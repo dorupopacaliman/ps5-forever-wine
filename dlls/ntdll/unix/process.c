@@ -821,6 +821,26 @@ static int ps5_game_loader_exists( const char *path )
     return !access( path, F_OK );
 }
 
+static unsigned int ps5_elapsed_ms( const struct timespec *start )
+{
+    struct timespec now;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    return (now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
+}
+
+/* The game role is the parent of a title without a desktop, hence without
+ * game_launch. WoW's frames stop while its thread waits for a new Agent. */
+static BOOL ps5_game_starts_agent( const UNICODE_STRING *image )
+{
+    const struct wine_ps5_title_runtime *runtime;
+
+    if (!ps5_direct_enabled()) return FALSE;
+    runtime = ps5_title_get_runtime();
+    return runtime->server_socket < 0 && !runtime->game_launch &&
+           wine_ps5_title_agent_image( (const uint16_t *)image->Buffer, image->Length / sizeof(WCHAR) );
+}
+
 static BOOL ps5_winebrowser_image( const UNICODE_STRING *image )
 {
     static const WCHAR name[] = {'w','i','n','e','b','r','o','w','s','e','r','.','e','x','e'};
@@ -890,6 +910,9 @@ static NTSTATUS create_user_process( HANDLE *process_handle_ptr, HANDLE *thread_
     char *unix_name = NULL;
 #ifdef __PROSPERO__
     char *unix_cwd = NULL;
+    BOOL early_return = FALSE;
+    struct timespec started;
+    unsigned int prepare_ms = 0;
 #endif
     struct startup_info_data *startup_info = NULL;
     ULONG startup_info_size, env_size;
@@ -953,6 +976,13 @@ static NTSTATUS create_user_process( HANDLE *process_handle_ptr, HANDLE *thread_
     if (!process_attr) process_attr = &empty_attr;
 
 #ifdef __PROSPERO__
+    /* kernelbase always sets the thread flag; the process flag is the caller's */
+    if (!parent && !debug && !token && !jobs_attr && !(process_flags & PROCESS_CREATE_FLAGS_SUSPENDED) &&
+        ps5_game_starts_agent( &path ))
+    {
+        early_return = TRUE;
+        clock_gettime( CLOCK_MONOTONIC, &started );
+    }
     if (ps5_direct_enabled())
     {
         static LONG refused_logged;
@@ -1245,6 +1275,9 @@ static NTSTATUS create_user_process( HANDLE *process_handle_ptr, HANDLE *thread_
 
     /* create the child process */
 
+#ifdef __PROSPERO__
+    if (early_return) prepare_ms = ps5_elapsed_ms( &started );
+#endif
     if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info
 #ifdef __PROSPERO__
                                  , HandleToULong(id.UniqueProcess), unix_cwd
@@ -1253,6 +1286,20 @@ static NTSTATUS create_user_process( HANDLE *process_handle_ptr, HANDLE *thread_
 
     close( socketfd[0] );
     socketfd[0] = -1;
+
+#ifdef __PROSPERO__
+    if (early_return)
+    {
+        /* As on Windows, return before the new process has initialized. If it
+         * fails from here on, its handle reports that, not our status. */
+        char line[128];
+
+        snprintf( line, sizeof(line), "wine: title agent start windows_pid=%u caller_tid=%04x prepare_ms=%u admission_ms=%u\n",
+                  HandleToULong(id.UniqueProcess), (unsigned int)GetCurrentThreadId(), prepare_ms, ps5_elapsed_ms( &started ) - prepare_ms );
+        sceKernelDebugOutText( 0, line );
+        goto created;
+    }
+#endif
 
     /* wait for the new process info to be ready */
 
@@ -1272,6 +1319,9 @@ static NTSTATUS create_user_process( HANDLE *process_handle_ptr, HANDLE *thread_
         goto done;
     }
 
+#ifdef __PROSPERO__
+created:
+#endif
     TRACE( "%s pid %04x tid %04x handles %p/%p\n", debugstr_us(&path),
            HandleToULong(id.UniqueProcess), HandleToULong(id.UniqueThread),
            process_handle, thread_handle );
