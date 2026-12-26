@@ -144,6 +144,7 @@ static int title_buffer_path_needs_mutation( const char *path );
 static NTSTATUS title_buffer_flush_directory_reason( const char *path, unsigned int reason );
 static NTSTATUS title_buffer_flush_fd_reason( HANDLE handle, int fd, unsigned int reason );
 static NTSTATUS title_buffer_disable_for_link(void);
+static int title_buffer_query_pending( HANDLE handle, off_t *end );
 #endif
 
 #ifdef __PROSPERO__
@@ -6201,14 +6202,19 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
     unsigned int reparse_tag;
     unsigned int options;
     unsigned int status;
+#ifdef __PROSPERO__
+    off_t pending_end = 0;
+#endif
 
     TRACE( "(%p,%p,%p,0x%08x,0x%08x)\n", handle, io, ptr, len, class);
 
     io->Information = 0;
 #ifdef __PROSPERO__
     title_write_trace_op_begin( handle, WINE_PS5_WRITE_TRACE_QUERY );
-    if ((status = ps5_title_flush_coalesced_write_reason(
-            handle, WINE_PS5_TITLE_BUFFER_BARRIER_QUERY )))
+    /* WoW asks for the size after every record of its caches: the answer below
+     * counts the pending data */
+    if (!(class == FileStandardInformation && title_buffer_query_pending( handle, &pending_end )) &&
+        (status = ps5_title_flush_coalesced_write_reason( handle, WINE_PS5_TITLE_BUFFER_BARRIER_QUERY )))
         return io->Status = status;
 #endif
 
@@ -6245,6 +6251,9 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 status = errno_to_status( errno );
             else
             {
+#ifdef __PROSPERO__
+                if (st.st_size < pending_end) st.st_size = pending_end;
+#endif
                 fill_file_info( &st, attr, info, class );
                 info->DeletePending = FALSE; /* FIXME */
             }
@@ -8994,6 +9003,35 @@ static int title_buffer_identity_pending( uint64_t dev, uint64_t ino )
 }
 
 
+
+/* Can the size of the file be told while this handle's data is pending?
+ * Only for WoW's caches, as written by this handle, with no failed write, and
+ * while the pending data directly continues the file. */
+static int title_buffer_query_pending( HANDLE handle, off_t *end )
+{
+    struct wine_ps5_title_lock lock;
+    struct stat st;
+    unsigned int i;
+    int found = 0;
+
+    *end = 0;
+    title_buffer_lock( &lock );
+    if (!InterlockedCompareExchange( &title_buffer_disabled, 0, 0 ))
+        for (i = 0; i < WINE_PS5_TITLE_BUFFER_RUNS; i++)
+        {
+            const struct title_buffer_run *run = &title_buffer.runs[i];
+
+            if (run->pending_status && run->error_handle == handle) { found = 0; break; }
+            if (!run->length || run->handle != handle) continue;
+            if (found || !wine_ps5_title_buffer_wow_cache_path( run->path ) ||
+                fstat( run->fd, &st ) || st.st_size < run->start) { found = 0; break; }
+            found = 1;
+            *end = run->end;
+        }
+    title_buffer_unlock( &lock );
+    if (!found) *end = 0;
+    return found;
+}
 
 static int title_buffer_resolve_handle_identity( HANDLE handle, uint64_t *dev, uint64_t *ino )
 {

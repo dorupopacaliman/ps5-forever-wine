@@ -544,6 +544,28 @@ static inline int wine_ps5_title_buffer_battlenet_path( const char *path, const 
 }
 
 
+/* World of Warcraft writes its hotfix caches record by record from its main
+ * thread and renames each complete file:
+ * World of Warcraft/<version>/Cache/ADB/<locale>/<name>.tmp */
+static inline int wine_ps5_title_buffer_wow_cache_path( const char *path )
+{
+    static const char * const parents[] = { "world of warcraft", NULL, "cache", "adb", NULL };
+    unsigned int depth = 0;
+    const char *end;
+
+    for (;; path = end + 1)
+    {
+        for (end = path; *end && *end != '/'; end++);
+        if (depth == sizeof(parents) / sizeof(parents[0]))
+            return !*end && end - path > 4 && wine_ps5_title_buffer_component( end - 4, 4, ".tmp" );
+        if (!*end) return 0;
+        if (!depth) depth = wine_ps5_title_buffer_component( path, end - path, parents[0] );
+        else if (parents[depth] ? wine_ps5_title_buffer_component( path, end - path, parents[depth] )
+                                : depth == 4 ? end - path == 4 : end > path) depth++;
+        else return 0;
+    }
+}
+
 static inline int wine_ps5_title_buffer_path( const char *path, const char *c_root,
                                               const char *w_root )
 {
@@ -553,6 +575,7 @@ static inline int wine_ps5_title_buffer_path( const char *path, const char *c_ro
     if (wine_ps5_title_buffer_under_root( path, c_root )) part = path + strlen( c_root );
     else if (wine_ps5_title_buffer_under_root( path, w_root )) part = path + strlen( w_root );
     else return 0;
+    if (wine_ps5_title_buffer_wow_cache_path( part )) return 1;
     for (; *part; part = *end ? end + 1 : end)
     {
         while (*part == '/') part++;

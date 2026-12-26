@@ -1666,6 +1666,26 @@ static void test_write_coalescing(void)
         { "Games/StarCraft II/SC2Data/data/data.000/extra", 0 },
         { "Games/StarCraft II/SC2Data/data", 0 }
     };
+    static const struct { const char *path; int eligible; } wow_cache[] =
+    {
+        { "Games/World of Warcraft/_forever_/Cache/ADB/enUS/ItemSparse32.tmp", 1 },
+        { "Games/World of Warcraft/_forever_/cache/adb/dede/spell32.TMP", 1 },
+        { "Games/World of Warcraft/_forever_/Cache/ADB/enUS/ItemSparse32.adb", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/ADB/enUS/DBCache.bin", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/ADB/enUS/.tmp", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/ADB/enUS/sub/Spell32.tmp", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/ADB/Spell32.tmp", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/ADB/enUS", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/ADB/", 0 },
+        { "Games/World of Warcraft/Cache/ADB/enUS/Spell32.tmp", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/ADB/enUSx/Spell32.tmp", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/ADB//Spell32.tmp", 0 },
+        { "Games/Other/_forever_/Cache/ADB/enUS/Spell32.tmp", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/WDB/enUS/creaturecache.wdb", 0 },
+        { "Games/World of Warcraft/_forever_/Cache/WDB/enUS/creaturecache.tmp", 0 },
+        { "Games/World of Warcraft/_forever_/WTF/Config.wtf", 0 },
+        { "Games/World of Warcraft/_forever_/WTF/SavedVariables/Blizzard_Console.lua.tmp", 0 }
+    };
     char path[256];
     unsigned int i;
     assert( WINE_PS5_TITLE_BUFFER_RUNS == 8 );
@@ -1697,6 +1717,15 @@ static void test_write_coalescing(void)
         assert( wine_ps5_title_buffer_path( path, c_root, w_root ) == casc[i].eligible );
         snprintf( path, sizeof(path), "%s/%s", w_root, casc[i].path );
         assert( wine_ps5_title_buffer_path( path, c_root, w_root ) == casc[i].eligible );
+    }
+    for (i = 0; i < sizeof(wow_cache) / sizeof(wow_cache[0]); i++)
+    {
+        snprintf( path, sizeof(path), "%s/%s", c_root, wow_cache[i].path );
+        assert( wine_ps5_title_buffer_path( path, c_root, w_root ) == wow_cache[i].eligible );
+        snprintf( path, sizeof(path), "%s/%s", w_root, wow_cache[i].path );
+        assert( wine_ps5_title_buffer_path( path, c_root, w_root ) == wow_cache[i].eligible );
+        snprintf( path, sizeof(path), "/tmp/%s", wow_cache[i].path );
+        assert( !wine_ps5_title_buffer_path( path, c_root, w_root ) );
     }
     assert( !wine_ps5_title_buffer_path(
         "/data/foreverx/Games/StarCraft II/SC2Data/data/data.000", c_root, w_root ) );
