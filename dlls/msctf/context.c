@@ -1122,3 +1122,9 @@ HRESULT Context_Uninitialize(ITfContext *iface)
     This->manager = NULL;
     return S_OK;
 }
+
+BOOL Context_HasTextStore(ITfContext *iface)
+{
+    /* a document manager of the application may return another kind */
+    return iface->lpVtbl == &ContextVtbl && impl_from_ITfContext(iface)->pITextStoreACP != NULL;
+}

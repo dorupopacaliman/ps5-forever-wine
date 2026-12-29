@@ -946,6 +946,8 @@ W32KAPI BOOL    WINAPI NtUserMoveWindow( HWND hwnd, INT x, INT y, INT cx, INT cy
 W32KAPI DWORD   WINAPI NtUserMsgWaitForMultipleObjectsEx( DWORD count, const HANDLE *handles,
                                                           DWORD timeout, DWORD mask, DWORD flags );
 W32KAPI void    WINAPI NtUserNotifyIMEStatus( HWND hwnd, UINT status );
+/* statuses of msctf, not of an IME: a text store took (1) or lost (0) the focus */
+#define NTUSER_TEXT_STORE_FOCUS  0x54530000
 W32KAPI void    WINAPI NtUserNotifyWinEvent( DWORD event, HWND hwnd, LONG object_id, LONG child_id );
 W32KAPI HWINSTA WINAPI NtUserOpenWindowStation( OBJECT_ATTRIBUTES *attr, ACCESS_MASK access );
 W32KAPI BOOL    WINAPI NtUserOpenClipboard( HWND hwnd, ULONG unk );

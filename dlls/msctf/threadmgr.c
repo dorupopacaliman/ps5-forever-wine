@@ -32,6 +32,7 @@
 #include "objbase.h"
 #include "olectl.h"
 
+#include "ntuser.h"
 #include "msctf.h"
 #include "msctf_internal.h"
 
@@ -103,6 +104,8 @@ typedef struct tagACLMulti {
 
     struct list AssociatedFocusWindows;
     HHOOK  focusHook;
+    BOOL   textFocus;  /* a text store has the focus */
+    HWND   textWindow; /* in this window */
 
     /* kept as separate lists to reduce unnecessary iterations */
     struct list     ActiveLanguageProfileNotifySink;
@@ -468,6 +471,27 @@ static HRESULT WINAPI ThreadMgr_Activate(ITfThreadMgrEx *iface, TfClientId *id)
     return ITfThreadMgrEx_ActivateEx(iface, id, 0);
 }
 
+static BOOL has_text_store(ITfDocumentMgr *docmgr)
+{
+    ITfContext *context = NULL;
+    BOOL ret;
+
+    if (!docmgr || FAILED(ITfDocumentMgr_GetTop(docmgr, &context)) || !context) return FALSE;
+    ret = Context_HasTextStore(context);
+    ITfContext_Release(context);
+    return ret;
+}
+
+/* Chromium tells only this interface that a text box, also one for passwords,
+ * took or lost the focus: the driver may show an on-screen keyboard. */
+static void notify_text_focus(ThreadMgr *This, HWND hwnd, BOOL focus)
+{
+    if (!focus && !This->textFocus) return;
+    if (focus) This->textWindow = hwnd;
+    This->textFocus = focus;
+    NtUserNotifyIMEStatus(This->textWindow, NTUSER_TEXT_STORE_FOCUS | focus);
+}
+
 static HRESULT WINAPI ThreadMgr_Deactivate(ITfThreadMgrEx *iface)
 {
     ThreadMgr *This = impl_from_ITfThreadMgrEx(iface);
@@ -485,6 +509,7 @@ static HRESULT WINAPI ThreadMgr_Deactivate(ITfThreadMgrEx *iface)
             ITfThreadMgrEventSink_OnSetFocus(&This->ITfThreadMgrEventSink_iface, 0, This->focus);
             ITfDocumentMgr_Release(This->focus);
             This->focus = 0;
+            notify_text_focus(This, 0, FALSE);
         }
     }
 
@@ -566,6 +591,7 @@ static HRESULT WINAPI ThreadMgr_SetFocus(ITfThreadMgrEx *iface, ITfDocumentMgr *
         ITfDocumentMgr_Release(This->focus);
 
     This->focus = check;
+    notify_text_focus(This, GetFocus(), has_text_store(check));
     return S_OK;
 }
 
@@ -638,6 +664,10 @@ ITfDocumentMgr *pdimNew, ITfDocumentMgr **ppdimPrev)
         return E_INVALIDARG;
 
     *ppdimPrev = NULL;
+
+    /* A window that lost the focus gives its text store up afterwards. */
+    if (This->textFocus && hwnd == This->textWindow && GetFocus() != hwnd && !has_text_store(pdimNew))
+        notify_text_focus(This, hwnd, FALSE);
 
     LIST_FOR_EACH_SAFE(cursor, cursor2, &This->AssociatedFocusWindows)
     {

@@ -732,6 +732,11 @@ LRESULT ime_driver_call( HWND hwnd, enum wine_ime_call call, WPARAM wparam, LPAR
  */
 void WINAPI NtUserNotifyIMEStatus( HWND hwnd, UINT status )
 {
+    if ((status & ~1) == NTUSER_TEXT_STORE_FOCUS)
+    {
+        user_driver->pSetTextInputFocus( hwnd, status & 1 );
+        return;
+    }
     user_driver->pNotifyIMEStatus( hwnd, status );
 #ifdef __PROSPERO__
     ps5_title_text_input( !!status, 2 );
