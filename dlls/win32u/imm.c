@@ -196,6 +196,19 @@ UINT_PTR WINAPI NtUserQueryInputContext( HIMC handle, UINT attr )
     return ret;
 }
 
+/* Tells the driver; the log also has what it is not told. */
+static void notify_text_focus( const char *source, HWND hwnd, BOOL focused, BOOL send )
+{
+#ifdef __PROSPERO__
+    extern int sceKernelDebugOutText( int level, const char *text );
+    char line[128];
+    snprintf( line, sizeof(line), "wine: title text focus source=%s hwnd=%p focus=%p active=%d sent=%d\n",
+              source, hwnd, get_focus(), focused, send );
+    sceKernelDebugOutText( 0, line );
+#endif
+    if (send) user_driver->pSetTextInputFocus( hwnd, focused );
+}
+
 /******************************************************************************
  *           NtUserAssociateInputContext   (win32u.@)
  */
@@ -240,13 +253,10 @@ UINT WINAPI NtUserAssociateInputContext( HWND hwnd, HIMC ctx, ULONG flags )
     release_win_ptr( win );
 
     /* Editors enable the IME on the focused window as a text field takes the
-     * focus and disable it as the focus leaves (Chromium); a driver without a
+     * focus and disable it as the focus leaves (Qt); a driver without a
      * keyboard may show one. */
-    if (get_focus() == hwnd)
-    {
-        if (flags == IACE_DEFAULT) user_driver->pSetTextInputFocus( hwnd, TRUE );
-        else if (!flags && !ctx) user_driver->pSetTextInputFocus( hwnd, FALSE );
-    }
+    if (flags == IACE_DEFAULT) notify_text_focus( "imm", hwnd, TRUE, get_focus() == hwnd );
+    else if (!flags && !ctx) notify_text_focus( "imm", hwnd, FALSE, get_focus() == hwnd );
 #ifdef __PROSPERO__
     /* A game may also hand its own context back, with no flags. */
     if (flags != IACE_IGNORENOCONTEXT) ps5_title_text_input( !!ctx, 1 );
@@ -734,7 +744,7 @@ void WINAPI NtUserNotifyIMEStatus( HWND hwnd, UINT status )
 {
     if ((status & ~1) == NTUSER_TEXT_STORE_FOCUS)
     {
-        user_driver->pSetTextInputFocus( hwnd, status & 1 );
+        notify_text_focus( "tsf", hwnd, status & 1, TRUE );
         return;
     }
     user_driver->pNotifyIMEStatus( hwnd, status );
