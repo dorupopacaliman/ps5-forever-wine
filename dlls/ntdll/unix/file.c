@@ -7933,7 +7933,7 @@ static int broker_query_fs( HANDLE handle, struct wb_statfs_reply *reply )
 
     if (now < __atomic_load_n( &broker_retry_at, __ATOMIC_SEQ_CST )) goto done;
     if (server_get_unix_name( handle, &path ) || !path) goto done;
-    if (!wb_path_root( path ) || strlen( path ) > WB_MAX_PATH) goto done;
+    if (!wb_statfs_path( path ) || strlen( path ) > WB_MAX_PATH) goto done;
     request.path_length = strlen( path );
     pthread_once( &broker_once, broker_init );
     index = broker_windows_index( GetCurrentThreadId() );

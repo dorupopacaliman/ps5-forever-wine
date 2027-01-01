@@ -31,7 +31,8 @@
  * broker to copy WB_ICON_FILE, a 512x512 PNG, over the home screen's copies
  * of the title's icon (/user/app/WB_TITLE_ID/... and /user/appmeta/...),
  * which a title cannot reach; it answers how many it replaced, or -errno.
- * WB_STATFS_MAGIC instead asks for filesystem space below WB_USER_ROOT:
+ * WB_STATFS_MAGIC instead asks for filesystem space at or below WB_USER_ROOT
+ * (drive W: is that folder itself, named without its last slash):
  * path_length bytes of path, with offset, length and reserved all zero.
  * It answers struct wb_statfs_reply (including on refusal), with the real
  * statfs counters or -errno; negative f_bavail is clamped to zero.
@@ -50,8 +51,9 @@
 #define WB_PORT        9141
 #define WB_MAGIC       0x31524257u   /* "WBR1" */
 /* 2: WB_USER_ROOT, versioned hello. 3: user data only, token in WB_USER_ROOT.
- * 4: WB_ICON_MAGIC. 5: WB_STATFS_MAGIC. 6: startup permission repair. */
-#define WB_VERSION     6
+ * 4: WB_ICON_MAGIC. 5: WB_STATFS_MAGIC. 6: startup permission repair.
+ * 7: WB_STATFS_MAGIC also takes WB_USER_ROOT itself. */
+#define WB_VERSION     7
 #define WB_TOKEN_BYTES 16
 #define WB_MAX_PATH    1024
 #define WB_MAX_WRITE   (16u << 20)
@@ -78,6 +80,14 @@ static inline size_t wb_path_root( const char *path )
         if ((p == path + length || p[-1] == '/') && p[0] == '.' && p[1] == '.' && (!p[2] || p[2] == '/'))
             return 0;
     return length;
+}
+
+/* Whether the free space of a path may be asked for: as above, or
+ * WB_USER_ROOT itself, with or without its last slash. Never for writes. */
+static inline int wb_statfs_path( const char *path )
+{
+    return path && (!__builtin_strcmp( path, WB_USER_ROOT ) || !__builtin_strcmp( path, "/data/forever" ) ||
+                    wb_path_root( path ));
 }
 
 struct wb_hello
