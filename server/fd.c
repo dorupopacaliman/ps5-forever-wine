@@ -2732,6 +2732,37 @@ static int census_mkdir( const char *name, mode_t mode )
 #define census_mkdir mkdir
 #endif
 
+#ifdef __PROSPERO__
+/* The name ps5_realpath gives a file that was just opened. It resolves no links,
+ * only "." and "..", and looks up every component to check that it exists. The
+ * open has proved that already. */
+static char *opened_file_path( const char *path )
+{
+    const char *end;
+    char *ret, *p;
+
+    if (path[0] != '/') return ps5_realpath( path, NULL );
+    if (!(ret = p = malloc( strlen(path) + 1 ))) return NULL;
+    for (; *path; path = end)
+    {
+        while (*path == '/') path++;
+        for (end = path; *end && *end != '/'; end++) /* nothing */;
+        if (end == path || (end == path + 1 && path[0] == '.')) continue;
+        if (end == path + 2 && path[0] == '.' && path[1] == '.')
+        {
+            while (p > ret && *--p != '/') /* nothing */;
+            continue;
+        }
+        *p++ = '/';
+        memcpy( p, path, end - path );
+        p += end - path;
+    }
+    if (p == ret) *p++ = '/';
+    *p = 0;
+    return ret;
+}
+#endif
+
 /* open() wrapper that returns a struct fd with no fd user set */
 struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
                     int flags, mode_t *mode, unsigned int access,
@@ -2876,7 +2907,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         phase_started = census_phase_start();
         if ((path = dup_fd_name( inprocess_server ? NULL : root, name )))
         {
-            fd->unix_name = inprocess_server ? ps5_realpath( path, NULL ) : realpath( path, NULL );
+            fd->unix_name = inprocess_server ? opened_file_path( path ) : realpath( path, NULL );
 #else
         if ((path = dup_fd_name( root, name )))
         {
